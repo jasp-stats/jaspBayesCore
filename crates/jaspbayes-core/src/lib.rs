@@ -21,6 +21,10 @@
 //! - **Bayesian Linear & Logistic Regression / BMA** (`BAS::bas.lm` / `BAS::bas.glm` / `jaspRegression`):
 //!   exact marginal likelihoods & shrinkage across all JASP/BAS priors, model priors, parallel
 //!   exact enumeration & MC3 MCMC search, `BF_incl`, and BMA posterior coefficient summaries.
+//! - **Bayesian Mixed Models (`BLMM` / `BGLMM`)** (`jaspMixedModels` / `rstanarm` / `stanova` / `loo` / `emmeans`):
+//!   hand-derived analytic gradients for all 8 GLM families & links, Stan `decov()` Cholesky-LKJ
+//!   non-centered random effects, parallel `nuts-rs` HMC sampling, `stanova` back-transformed tables,
+//!   `VarCorr`, `ranef`, `WAIC` + `PSIS-LOO`, and `emmeans` / `emtrends` / custom contrasts.
 
 pub mod correlation;
 pub mod design;
@@ -28,6 +32,8 @@ pub mod error;
 pub mod frequencies;
 pub mod lm;
 pub mod math;
+#[cfg(feature = "mixed")]
+pub mod mixed;
 pub mod regression;
 pub mod ttest;
 
@@ -48,6 +54,13 @@ pub use lm::gibbs::sample_posterior;
 pub use lm::{
     AnovaConfig, AnovaResult, EffectsRow, IntegrationMethod, LmBfConfig, LmBfResult,
     ModelComparisonRow, ModelPrior, ParameterSummary, PostHocRow, PosteriorResult,
+};
+#[cfg(feature = "mixed")]
+pub use mixed::{
+    fit_bglmm, fit_blmm, fit_mixed_model, CompiledMixedModel, ContrastRow, EmmeansResult,
+    EmmeansRow, Family, FitStats, Link, McmcDiagnostics, MixedConfig, MixedFit,
+    ParamDiagnosticSummary, RandomEffectSpec, RanefGroup, StanovaRow, StanovaTermTable,
+    VarCorrGroup,
 };
 pub use regression::{
     bas_glm_logistic, bas_lm, BasCoeffSummary, BasLinearConfig, BasLinearPrior, BasLinearResult,

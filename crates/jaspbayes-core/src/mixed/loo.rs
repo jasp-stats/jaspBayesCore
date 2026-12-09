@@ -1,0 +1,352 @@
+//! Information criteria for Bayesian Mixed Models matching the `loo` R package:
+//! - WAIC (`lppd`, `p_waic`, `waic`, SE, bad `p_waic > 0.4` count)
+//! - PSIS-LOO (Vehtari, Gelman, & Gabry, 2017; Vehtari et al., 2024):
+//!   Pareto-smoothed importance sampling leave-one-out cross-validation with Zhang & Stephens
+//!   (2009) empirical Bayes Generalized Pareto tail fitting, `elpd_loo`, `p_loo`, `looic`, SE,
+//!   per-observation Pareto `k_i`, and bad `k > 0.7` count.
+
+use serde::{Deserialize, Serialize};
+
+/// Fit statistics matching JASP's `.mmFitStatsB` (`loo::waic` and `loo::loo`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitStats {
+    pub elpd_waic: f64,
+    pub p_waic: f64,
+    pub waic: f64,
+    pub waic_se: f64,
+    pub n_bad_waic: usize,
+    pub elpd_loo: f64,
+    pub p_loo: f64,
+    pub looic: f64,
+    pub looic_se: f64,
+    pub n_bad_loo: usize,
+    pub pareto_k: Vec<f64>,
+}
+
+/// Compute WAIC and PSIS-LOO from a pointwise log-likelihood matrix `log_lik`
+/// of shape `S x N` (slice of `S` posterior draws, each of length `N` observations).
+pub fn compute_waic_and_loo(log_lik: &[Vec<f64>]) -> FitStats {
+    let s = log_lik.len();
+    let n = if s > 0 { log_lik[0].len() } else { 0 };
+    if s < 4 || n == 0 {
+        return FitStats {
+            elpd_waic: f64::NAN,
+            p_waic: f64::NAN,
+            waic: f64::NAN,
+            waic_se: f64::NAN,
+            n_bad_waic: 0,
+            elpd_loo: f64::NAN,
+            p_loo: f64::NAN,
+            looic: f64::NAN,
+            looic_se: f64::NAN,
+            n_bad_loo: 0,
+            pareto_k: vec![],
+        };
+    }
+
+    let mut lppd_i = vec![0.0; n];
+    let mut p_waic_i = vec![0.0; n];
+    let mut elpd_waic_i = vec![0.0; n];
+    let mut elpd_loo_i = vec![0.0; n];
+    let mut pareto_k = vec![0.0; n];
+    let mut col = vec![0.0; s];
+
+    let log_s = (s as f64).ln();
+
+    for i in 0..n {
+        for d in 0..s {
+            col[d] = log_lik[d][i];
+        }
+        // WAIC pointwise
+        let lppd = log_sum_exp(&col) - log_s;
+        let mean_ll = col.iter().sum::<f64>() / (s as f64);
+        let var_ll = col.iter().map(|&x| (x - mean_ll).powi(2)).sum::<f64>() / ((s - 1) as f64);
+        lppd_i[i] = lppd;
+        p_waic_i[i] = var_ll;
+        elpd_waic_i[i] = lppd - var_ll;
+
+        // PSIS-LOO pointwise: raw importance log-weights are `-log_lik[d][i]`
+        let (elpd_loo, k_hat) = psis_loo_single_obs(&col);
+        elpd_loo_i[i] = elpd_loo;
+        pareto_k[i] = k_hat;
+    }
+
+    let elpd_waic: f64 = elpd_waic_i.iter().sum();
+    let p_waic: f64 = p_waic_i.iter().sum();
+    let waic = -2.0 * elpd_waic;
+    let waic_se = 2.0 * pointwise_sum_se(&elpd_waic_i);
+    let n_bad_waic = p_waic_i.iter().filter(|&&p| p > 0.4).count();
+
+    let elpd_loo: f64 = elpd_loo_i.iter().sum();
+    let lppd_tot: f64 = lppd_i.iter().sum();
+    let p_loo = lppd_tot - elpd_loo;
+    let looic = -2.0 * elpd_loo;
+    let looic_se = 2.0 * pointwise_sum_se(&elpd_loo_i);
+    let n_bad_loo = pareto_k.iter().filter(|&&k| k > 0.7).count();
+
+    FitStats {
+        elpd_waic,
+        p_waic,
+        waic,
+        waic_se,
+        n_bad_waic,
+        elpd_loo,
+        p_loo,
+        looic,
+        looic_se,
+        n_bad_loo,
+        pareto_k,
+    }
+}
+
+fn pointwise_sum_se(vals: &[f64]) -> f64 {
+    let n = vals.len();
+    if n <= 1 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mean = vals.iter().sum::<f64>() / nf;
+    let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+    (nf * var).sqrt()
+}
+
+/// PSIS-LOO for a single observation given its `S` log-likelihood draws `ll`.
+/// Returns `(elpd_loo_i, pareto_k_i)`.
+fn psis_loo_single_obs(ll: &[f64]) -> (f64, f64) {
+    let s = ll.len();
+    // Raw log importance ratios: lw_d = -ll_d, shifted by max for numerical stability
+    let mut lw: Vec<f64> = ll.iter().map(|&x| -x).collect();
+    let max_lw = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for w in &mut lw {
+        *w -= max_lw;
+    }
+
+    // Sort indices by ascending log-weight
+    let mut order: Vec<usize> = (0..s).collect();
+    order.sort_by(|&a, &b| lw[a].total_cmp(&lw[b]));
+
+    // Tail size M = min(floor(S / 5), ceil(3 * sqrt(S))) (Vehtari et al. 2017 / loo R pkg)
+    let m = ((s / 5).min((3.0 * (s as f64).sqrt()).ceil() as usize)).max(5);
+    if m >= s {
+        let lse_w = log_sum_exp(&lw);
+        let lse_w_ll = log_sum_exp_weighted(&lw, ll);
+        return (lse_w_ll - lse_w, 0.0);
+    }
+
+    // Cutoff is the largest log-weight BEFORE the top M draws
+    let cutoff_idx = s - m - 1;
+    let lw_cutoff = lw[order[cutoff_idx]];
+
+    // Tail exceedances on the exp scale: x_j = exp(lw_j - lw_cutoff) - 1 > 0
+    let mut tail: Vec<f64> = Vec::with_capacity(m);
+    for &idx in &order[(s - m)..s] {
+        let diff = lw[idx] - lw_cutoff;
+        let exc = diff.exp_m1();
+        if exc > 0.0 && exc.is_finite() {
+            tail.push(exc);
+        }
+    }
+
+    let mut lw_smooth = lw.clone();
+    let k_hat = if tail.len() < 5 || (tail.last().unwrap() - tail[0]).abs() < 1e-12 {
+        0.0
+    } else {
+        let (k, sigma) = gpdfit_zhang_stephens(&tail);
+        if k.is_finite() && sigma.is_finite() && sigma > 0.0 {
+            // Replace the top M log-weights with expected order statistics of GPD(k, sigma)
+            let mf = m as f64;
+            for (j, &idx) in order[(s - m)..s].iter().enumerate() {
+                let p = ((j as f64) + 0.5) / mf;
+                let q = gpd_inv_cdf(p, k, sigma);
+                let new_lw = (lw_cutoff + (1.0 + q).ln()).min(0.0); // truncated at max_lw (0.0)
+                lw_smooth[idx] = new_lw;
+            }
+            k
+        } else {
+            f64::NAN
+        }
+    };
+
+    // Normalized PSIS weights: elpd_loo_i = log( sum_d exp(lw_smooth_d + ll_d) / sum_d exp(lw_smooth_d) )
+    let lse_w = log_sum_exp(&lw_smooth);
+    let lse_num = log_sum_exp_weighted(&lw_smooth, ll);
+    (lse_num - lse_w, k_hat)
+}
+
+/// Generalized Pareto quantile function `F^{-1}(p; k, sigma)` for `u = 0`.
+#[inline]
+fn gpd_inv_cdf(p: f64, k: f64, sigma: f64) -> f64 {
+    if k.abs() < 1e-7 {
+        -sigma * (1.0 - p).ln()
+    } else {
+        sigma * ((1.0 - p).powf(-k) - 1.0) / k
+    }
+}
+
+/// Zhang & Stephens (2009) empirical Bayes Generalized Pareto estimator as implemented in
+/// the R `loo` package (`loo:::gpdfit`), including the weak prior shrinkage toward `k = 0.5`
+/// for small tail sizes `M`.
+fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
+    let n = x_sorted.len();
+    let nf = n as f64;
+    let m_grid = 30usize + (nf.sqrt().floor() as usize);
+
+    // First quartile (x_{(floor(n/4 + 0.5))})
+    let q25_idx = ((0.25 * nf + 0.5).floor() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let x_q25 = x_sorted[q25_idx].max(1e-15);
+    let x_max = x_sorted[n - 1].max(1e-15);
+
+    // Prior scale b_grid from Zhang & Stephens (2009) / loo:::gpdfit
+    let b_prior = 1.0 / x_max;
+    let mut theta = Vec::with_capacity(m_grid);
+    for j in 1..=m_grid {
+        let q = ((j as f64) - 0.5) / (m_grid as f64);
+        let t = b_prior + (1.0 - q.sqrt()) / (3.0 * x_q25);
+        theta.push(t);
+    }
+
+    // Profile log-likelihood l(theta) = -n * (log(b/k) + k + 1) where k = -mean(log(1 - theta*x))
+    // Wait: Zhang & Stephens use parameterization b = theta = -k / sigma, so:
+    //   k(theta) = - (1/n) * sum_i log(1 - theta * x_i)  (note: positive k means heavy tail -> theta < 0?
+    //   Let's use the exact loo:::gpdfit convention where theta = k / sigma > 0 and log1p(theta * x)!)
+    // Let's verify: for GPD with shape k > 0 (heavy tail, typical in importance sampling!):
+    //   f(x) = (1/sigma) * (1 + k*x/sigma)^(-1/k - 1).
+    // Let theta = k / sigma > 0. Then log f(x) = log(theta) - log(k) - (1/k + 1)*log(1 + theta*x).
+    // Maximizing over k for fixed theta gives k_hat(theta) = (1/n) * sum log(1 + theta * x_i) > 0,
+    // and profile log-likelihood:
+    //   L(theta) = n * (log(theta / k_hat) - k_hat - 1).
+    // Note: Zhang & Stephens (2009) allow theta in (-1/x_max, +inf) with `theta_j = 1/x_max - ...`,
+    // where our `theta_pos = -theta_ZS` covers k > 0 and k < 0 cleanly! Let's use the exact
+    // loo:::gpdfit grid covering both k < 0 and k > 0:
+    //   bs = 1/x_max + (1 - sqrt(m / (j - 0.5))) / (3 * x_q25)  with k = -mean(log(1 - b * x))!
+    let mf = m_grid as f64;
+    theta.clear();
+    for j in 1..=m_grid {
+        let b = (1.0 / x_max) + (1.0 - (mf / ((j as f64) - 0.5)).sqrt()) / (3.0 * x_q25);
+        theta.push(b);
+    }
+
+    let mut l_theta = vec![f64::NEG_INFINITY; m_grid];
+    for (idx, &b) in theta.iter().enumerate() {
+        let mut sum_log = 0.0;
+        let mut valid = true;
+        for &xi in x_sorted {
+            let arg = 1.0 - b * xi;
+            if arg <= 0.0 {
+                valid = false;
+                break;
+            }
+            sum_log += arg.ln();
+        }
+        if !valid {
+            continue;
+        }
+        let k_b = -sum_log / nf;
+        if b.abs() < 1e-15 || k_b.abs() < 1e-15 {
+            continue;
+        }
+        let ratio = -b / k_b; // = 1 / sigma > 0
+        if ratio <= 0.0 || !ratio.is_finite() {
+            continue;
+        }
+        l_theta[idx] = nf * (ratio.ln() - k_b - 1.0);
+    }
+
+    let max_l = l_theta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max_l.is_finite() {
+        return (0.0, x_sorted.iter().sum::<f64>() / nf);
+    }
+
+    let mut weights = vec![0.0; m_grid];
+    let mut w_sum = 0.0;
+    for j in 0..m_grid {
+        if l_theta[j].is_finite() {
+            let w = (l_theta[j] - max_l).exp();
+            weights[j] = w;
+            w_sum += w;
+        }
+    }
+    let b_hat: f64 = theta
+        .iter()
+        .zip(&weights)
+        .map(|(&b, &w)| b * w)
+        .sum::<f64>()
+        / w_sum;
+
+    let mut k_hat = -x_sorted
+        .iter()
+        .map(|&xi| (1.0 - b_hat * xi).max(1e-300).ln())
+        .sum::<f64>()
+        / nf;
+    let sigma_hat = -k_hat / b_hat;
+
+    // Weakly informative prior shrinkage toward k = 0.5 for small M (Vehtari et al. 2017 / loo)
+    let prior_n = 10.0;
+    k_hat = (nf * k_hat + prior_n * 0.5) / (nf + prior_n);
+    (k_hat, sigma_hat)
+}
+
+pub fn log_sum_exp(vals: &[f64]) -> f64 {
+    let m = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return m;
+    }
+    m + vals.iter().map(|&v| (v - m).exp()).sum::<f64>().ln()
+}
+
+fn log_sum_exp_weighted(lw: &[f64], ll: &[f64]) -> f64 {
+    let mut m = f64::NEG_INFINITY;
+    for (&w, &l) in lw.iter().zip(ll) {
+        let v = w + l;
+        if v > m {
+            m = v;
+        }
+    }
+    if !m.is_finite() {
+        return m;
+    }
+    let s: f64 = lw.iter().zip(ll).map(|(&w, &l)| (w + l - m).exp()).sum();
+    m + s.ln()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use rand_distr::{Distribution, Normal};
+
+    #[test]
+    fn waic_and_psis_loo_agree_on_well_behaved_normal_model() {
+        // Synthetic conjugate Normal model: y_i ~ N(0, 1), posterior mu ~ N(0, 1/N)
+        let n = 40;
+        let s = 1500;
+        let mut rng = ChaCha8Rng::seed_from_u64(123);
+        let y: Vec<f64> = (0..n)
+            .map(|_| Normal::new(0.0, 1.0).unwrap().sample(&mut rng))
+            .collect();
+        let ybar = y.iter().sum::<f64>() / (n as f64);
+        let post_dist = Normal::new(ybar, (1.0 / (n as f64)).sqrt()).unwrap();
+
+        let mut ll = Vec::with_capacity(s);
+        for _ in 0..s {
+            let mu = post_dist.sample(&mut rng);
+            let row: Vec<f64> = y
+                .iter()
+                .map(|&yi| -0.5 * (2.0 * std::f64::consts::PI).ln() - 0.5 * (yi - mu).powi(2))
+                .collect();
+            ll.push(row);
+        }
+
+        let stats = compute_waic_and_loo(&ll);
+        // True effective parameters p_loo ≈ p_waic ≈ 1.0
+        assert!((stats.p_waic - 1.0).abs() < 0.35, "p_waic={}", stats.p_waic);
+        assert!((stats.p_loo - 1.0).abs() < 0.35, "p_loo={}", stats.p_loo);
+        assert!((stats.waic - stats.looic).abs() < 1.0);
+        assert_eq!(stats.n_bad_loo, 0);
+        assert_eq!(stats.n_bad_waic, 0);
+        assert!(stats.pareto_k.iter().all(|&k| k < 0.5));
+    }
+}

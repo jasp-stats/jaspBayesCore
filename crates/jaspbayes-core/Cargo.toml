@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 description.workspace = true
 
+[features]
+default = ["mixed"]
+mixed = ["dep:nuts-rs"]
+
 [dependencies]
 nalgebra.workspace = true
 rayon.workspace = true
@@ -15,6 +19,7 @@ rand_distr.workspace = true
 statrs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+nuts-rs = { workspace = true, optional = true }
 
 [[example]]
 name = "demo"

@@ -1,6 +1,8 @@
-"""High-performance pure-Rust Bayesian statistics library matching JASP's Tier 1 R stack."""
+"""High-performance pure-Rust Bayesian statistics library matching JASP's R stack."""
 
 from ._jaspbayes_rs import (
+    EmmeansResult,
+    MixedFit,
     py_ab_test_bf as ab_test_bf,
     py_anova_bf as anova_bf,
     py_bas_glm_logistic as bas_glm_logistic,
@@ -8,6 +10,8 @@ from ._jaspbayes_rs import (
     py_binomial_bf as binomial_bf,
     py_contingency_table_bf as contingency_table_bf,
     py_equivalence_ttest_bf as equivalence_ttest_bf,
+    py_fit_bglmm as fit_bglmm,
+    py_fit_blmm as fit_blmm,
     py_informed_ttest_bf as informed_ttest_bf,
     py_kendall_bf as kendall_bf,
     py_kendall_bf_from_stat as kendall_bf_from_stat,
@@ -24,6 +28,8 @@ from ._jaspbayes_rs import (
 )
 
 __all__ = [
+    "EmmeansResult",
+    "MixedFit",
     "ab_test_bf",
     "anova_bf",
     "bas_glm_logistic",
@@ -31,6 +37,8 @@ __all__ = [
     "binomial_bf",
     "contingency_table_bf",
     "equivalence_ttest_bf",
+    "fit_bglmm",
+    "fit_blmm",
     "informed_ttest_bf",
     "kendall_bf",
     "kendall_bf_from_stat",

@@ -10,7 +10,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-fn to_py_err(e: BfError) -> PyErr {
+mod mixed;
+
+pub(crate) fn to_py_err(e: BfError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
@@ -1174,5 +1176,9 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_sample_posterior, m)?)?;
     m.add_function(wrap_pyfunction!(py_eval_log_integrand, m)?)?;
     m.add_function(wrap_pyfunction!(py_post_hoc_comparisons, m)?)?;
+    m.add_class::<mixed::PyMixedFit>()?;
+    m.add_class::<mixed::PyEmmeansResult>()?;
+    m.add_function(wrap_pyfunction!(mixed::py_fit_blmm, m)?)?;
+    m.add_function(wrap_pyfunction!(mixed::py_fit_bglmm, m)?)?;
     Ok(())
 }
