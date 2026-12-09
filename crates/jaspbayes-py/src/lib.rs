@@ -1,0 +1,1178 @@
+//! PyO3 Python bindings for `jaspbayes-core`.
+
+use std::collections::BTreeMap;
+
+use jaspbayes_core::design::contrasts::TermKind;
+use jaspbayes_core::design::sufficient::MaximalDesign;
+use jaspbayes_core::lm::integrand::SubModelEvaluator;
+use jaspbayes_core::*;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+fn to_py_err(e: BfError) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+fn parse_alternative(alt: &str) -> PyResult<Alternative> {
+    match alt {
+        "two-sided" | "two_sided" | "twoSided" => Ok(Alternative::TwoSided),
+        "greater" | "right" => Ok(Alternative::Greater),
+        "less" | "left" => Ok(Alternative::Less),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid alternative '{other}'. Expected 'two-sided', 'greater', or 'less'."
+        ))),
+    }
+}
+
+fn parse_method(method: &str) -> PyResult<IntegrationMethod> {
+    match method {
+        "auto" => Ok(IntegrationMethod::Auto),
+        "laplace" => Ok(IntegrationMethod::Laplace),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid method '{other}'. Expected 'auto' or 'laplace'."
+        ))),
+    }
+}
+
+fn parse_model_prior(
+    model_prior: &str,
+    prior_alpha: f64,
+    prior_beta: f64,
+    prior_p: f64,
+) -> PyResult<ModelPrior> {
+    match model_prior {
+        "uniform" => Ok(ModelPrior::Uniform),
+        "beta-binomial" | "beta_binomial" | "betaBinomial" => Ok(ModelPrior::BetaBinomial {
+            alpha: prior_alpha,
+            beta: prior_beta,
+        }),
+        "bernoulli" => Ok(ModelPrior::Bernoulli { p: prior_p }),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid model_prior '{other}'. Expected 'uniform', 'beta-binomial', or 'bernoulli'."
+        ))),
+    }
+}
+
+fn parse_bas_model_prior(
+    model_prior: &str,
+    alpha: f64,
+    beta: f64,
+    prob: f64,
+    u: f64,
+    lambda: f64,
+) -> PyResult<BasModelPrior> {
+    match model_prior {
+        "uniform" => Ok(BasModelPrior::Uniform),
+        "beta-binomial" | "beta_binomial" | "betaBinomial" => {
+            Ok(BasModelPrior::BetaBinomial { alpha, beta })
+        }
+        "bernoulli" => Ok(BasModelPrior::Bernoulli { prob }),
+        "castillo" => Ok(BasModelPrior::Castillo { u }),
+        "wilson" => Ok(BasModelPrior::Wilson { lambda }),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid BAS model_prior '{other}'. Expected 'uniform', 'beta-binomial', 'bernoulli', 'castillo', or 'wilson'."
+        ))),
+    }
+}
+
+fn parse_effect_size_prior(
+    prior_type: &str,
+    location: f64,
+    scale: f64,
+    df: f64,
+) -> PyResult<EffectSizePrior> {
+    match prior_type {
+        "default" | "default_cauchy" | "defaultCauchy" => {
+            Ok(EffectSizePrior::DefaultCauchy { rscale: scale })
+        }
+        "cauchy" => Ok(EffectSizePrior::InformedCauchy { location, scale }),
+        "t" => Ok(EffectSizePrior::InformedT {
+            location,
+            scale,
+            df,
+        }),
+        "normal" => Ok(EffectSizePrior::InformedNormal {
+            mean: location,
+            sd: scale,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid prior_type '{other}'. Expected 'default', 'cauchy', 't', or 'normal'."
+        ))),
+    }
+}
+
+fn build_data_table(
+    y: Vec<f64>,
+    fixed_factors: BTreeMap<String, Vec<String>>,
+    random_factors: BTreeMap<String, Vec<String>>,
+    covariates: BTreeMap<String, Vec<f64>>,
+) -> PyResult<DataTable> {
+    let mut dt = DataTable::new(y).map_err(to_py_err)?;
+    for (name, vals) in fixed_factors {
+        dt.add_factor(name, &vals, FactorKind::Fixed)
+            .map_err(to_py_err)?;
+    }
+    for (name, vals) in random_factors {
+        dt.add_factor(name, &vals, FactorKind::Random)
+            .map_err(to_py_err)?;
+    }
+    for (name, vals) in covariates {
+        dt.add_continuous(name, vals).map_err(to_py_err)?;
+    }
+    Ok(dt)
+}
+
+fn ttest_result_to_py<'py>(py: Python<'py>, r: &TTestResult) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("log_bf10", r.log_bf10)?;
+    d.set_item("bf10", r.bf10)?;
+    d.set_item("bf01", r.bf01)?;
+    d.set_item("rel_error", r.rel_error)?;
+    d.set_item("t_stat", r.t_stat)?;
+    d.set_item("df", r.df)?;
+    d.set_item("n_eff", r.n_eff)?;
+    Ok(d)
+}
+
+fn corr_result_to_py<'py>(py: Python<'py>, r: &CorrelationResult) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("stat", r.stat)?;
+    d.set_item("n", r.n)?;
+    d.set_item("kappa", r.kappa)?;
+    d.set_item("log_bf10", r.log_bf10)?;
+    d.set_item("bf10", r.bf10)?;
+    d.set_item("bf01", r.bf01)?;
+    d.set_item("post_median", r.post_median)?;
+    d.set_item("ci_lower", r.ci_lower)?;
+    d.set_item("ci_upper", r.ci_upper)?;
+    d.set_item("ci_level", r.ci_level)?;
+    Ok(d)
+}
+
+fn odds_summary_to_py<'py>(py: Python<'py>, s: &OddsRatioSummary) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("mean", s.mean)?;
+    d.set_item("median", s.median)?;
+    d.set_item("sd", s.sd)?;
+    d.set_item("ci_lower", s.ci_lower)?;
+    d.set_item("ci_upper", s.ci_upper)?;
+    d.set_item("ci_level", s.ci_level)?;
+    Ok(d)
+}
+
+fn bas_models_to_py<'py>(
+    py: Python<'py>,
+    models: &[BasModelRow],
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        let d = PyDict::new(py);
+        d.set_item("predictors", &m.predictors)?;
+        d.set_item("label", &m.label)?;
+        d.set_item("prior_prob", m.prior_prob)?;
+        d.set_item("post_prob", m.post_prob)?;
+        d.set_item("log_marg", m.log_marg)?;
+        d.set_item("bf10", m.bf10)?;
+        d.set_item("bf_m", m.bf_m)?;
+        d.set_item("fit_stat", m.fit_stat)?;
+        d.set_item("shrinkage", m.shrinkage)?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+fn bas_coeffs_to_py<'py>(
+    py: Python<'py>,
+    coeffs: &[BasCoeffSummary],
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut out = Vec::with_capacity(coeffs.len());
+    for c in coeffs {
+        let d = PyDict::new(py);
+        d.set_item("name", &c.name)?;
+        d.set_item("p_incl", c.p_incl)?;
+        d.set_item("p_incl_given_data", c.p_incl_given_data)?;
+        d.set_item("bf_incl", c.bf_incl)?;
+        d.set_item("post_mean", c.post_mean)?;
+        d.set_item("post_sd", c.post_sd)?;
+        d.set_item("ci_lower", c.ci_lower)?;
+        d.set_item("ci_upper", c.ci_upper)?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// JZS Bayesian t-test directly from sufficient statistics `(t, n1, n2)`.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, rscale=0.7071067811865476, alternative="two-sided"))]
+fn py_ttest_bf_from_stat<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    rscale: f64,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| ttest_bf_from_stat(t, n1, n2, rscale, alt))
+        .map_err(to_py_err)?;
+    ttest_result_to_py(py, &res)
+}
+
+/// Bayesian one-sample, paired, or independent t-test on raw arrays.
+#[pyfunction]
+#[pyo3(signature = (x, y=None, paired=false, mu0=0.0, rscale=0.7071067811865476, alternative="two-sided"))]
+fn py_ttest_bf<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Option<Vec<f64>>,
+    paired: bool,
+    mu0: f64,
+    rscale: f64,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = EffectSizePrior::DefaultCauchy { rscale };
+    let res = py
+        .allow_threads(|| match y {
+            None => one_sample_ttest_bf(&x, mu0, prior, alt),
+            Some(ref yv) if paired => paired_ttest_bf(&x, yv, prior, alt),
+            Some(ref yv) => independent_ttest_bf(&x, yv, prior, alt),
+        })
+        .map_err(to_py_err)?;
+    ttest_result_to_py(py, &res)
+}
+
+/// Informed Bayesian t-test (Cauchy, Student-t, or Normal prior) from sufficient statistics.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, prior_type="cauchy", location=0.0, scale=0.7071067811865476, df=1.0, alternative="two-sided"))]
+fn py_informed_ttest_bf<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    prior_type: &str,
+    location: f64,
+    scale: f64,
+    df: f64,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = parse_effect_size_prior(prior_type, location, scale, df)?;
+    let res = py
+        .allow_threads(|| informed_ttest_bf_from_stat(t, n1, n2, prior, alt))
+        .map_err(to_py_err)?;
+    ttest_result_to_py(py, &res)
+}
+
+/// Bayesian Equivalence T-Test for interval `[lower, upper]` on standardized effect size `delta`.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, lower=-0.1, upper=0.1, prior_type="default", location=0.0, scale=0.7071067811865476, df=1.0, alternative="two-sided"))]
+#[allow(clippy::too_many_arguments)]
+fn py_equivalence_ttest_bf<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    lower: f64,
+    upper: f64,
+    prior_type: &str,
+    location: f64,
+    scale: f64,
+    df: f64,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = parse_effect_size_prior(prior_type, location, scale, df)?;
+    let res = py
+        .allow_threads(|| equivalence_ttest_bf_from_stat(t, n1, n2, lower, upper, prior, alt))
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("prior_prob_in", res.prior_prob_in)?;
+    d.set_item("prior_prob_out", res.prior_prob_out)?;
+    d.set_item("post_prob_in", res.post_prob_in)?;
+    d.set_item("post_prob_out", res.post_prob_out)?;
+    d.set_item("bf_in_all", res.bf_in_all)?;
+    d.set_item("bf_out_all", res.bf_out_all)?;
+    d.set_item("bf_in_out", res.bf_in_out)?;
+    d.set_item("log_bf_in_out", res.log_bf_in_out)?;
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("t_stat", res.t_stat)?;
+    d.set_item("df", res.df)?;
+    d.set_item("n_eff", res.n_eff)?;
+    Ok(d)
+}
+
+/// Parallel Bayesian Mann-Whitney U (independent) or Wilcoxon signed-rank (one-sample/paired) test.
+#[pyfunction]
+#[pyo3(signature = (x, y=None, paired=false, rscale=0.7071067811865476, alternative="two-sided", n_samples=1000, n_chains=5, seed=42))]
+fn py_wilcoxon_bf<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Option<Vec<f64>>,
+    paired: bool,
+    rscale: f64,
+    alternative: &str,
+    n_samples: usize,
+    n_chains: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| match y {
+            None => wilcoxon_signed_rank_bf(&x, rscale, alt, n_samples, n_chains, seed),
+            Some(ref yv) if paired => {
+                let diffs: Vec<f64> = x.iter().zip(yv.iter()).map(|(&a, &b)| a - b).collect();
+                wilcoxon_signed_rank_bf(&diffs, rscale, alt, n_samples, n_chains, seed)
+            }
+            Some(ref yv) => mann_whitney_bf(&x, yv, rscale, alt, n_samples, n_chains, seed),
+        })
+        .map_err(to_py_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf01", res.bf01)?;
+    d.set_item("w_stat", res.w_stat)?;
+    d.set_item("r_hat", res.r_hat)?;
+    d.set_item("median", res.median)?;
+    d.set_item("ci_lower", res.ci_lower)?;
+    d.set_item("ci_upper", res.ci_upper)?;
+    Ok(d)
+}
+
+/// Exact Bayesian Binomial Test (`jaspFrequencies::BinomialTestBayesian`).
+#[pyfunction]
+#[pyo3(signature = (successes, trials, theta0=0.5, prior_a=1.0, prior_b=1.0, alternative="two-sided", ci_level=0.95))]
+fn py_binomial_bf<'py>(
+    py: Python<'py>,
+    successes: usize,
+    trials: usize,
+    theta0: f64,
+    prior_a: f64,
+    prior_b: f64,
+    alternative: &str,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| binomial_bf(successes, trials, theta0, prior_a, prior_b, alt, ci_level))
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("successes", res.successes)?;
+    d.set_item("trials", res.trials)?;
+    d.set_item("proportion", res.proportion)?;
+    d.set_item("test_value", res.test_value)?;
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf01", res.bf01)?;
+    d.set_item("post_alpha", res.post_alpha)?;
+    d.set_item("post_beta", res.post_beta)?;
+    d.set_item("post_mean", res.post_mean)?;
+    d.set_item("post_median", res.post_median)?;
+    d.set_item("ci_lower", res.ci_lower)?;
+    d.set_item("ci_upper", res.ci_upper)?;
+    d.set_item("ci_level", res.ci_level)?;
+    Ok(d)
+}
+
+/// Exact Bayesian Multinomial Test (`jaspFrequencies::MultinomialTestBayesian`).
+#[pyfunction]
+#[pyo3(signature = (counts, alphas=None, thetas=None, ci_level=0.95))]
+fn py_multinomial_bf<'py>(
+    py: Python<'py>,
+    counts: Vec<usize>,
+    alphas: Option<Vec<f64>>,
+    thetas: Option<Vec<f64>>,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let k = counts.len();
+    let a = alphas.unwrap_or_else(|| vec![1.0; k]);
+    let t = thetas.unwrap_or_else(|| vec![1.0 / (k.max(1) as f64); k]);
+    let res = py
+        .allow_threads(|| multinomial_bf(&counts, &a, &t, ci_level))
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("total_count", res.total_count)?;
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf01", res.bf01)?;
+    d.set_item("ci_level", res.ci_level)?;
+    let mut cats = Vec::with_capacity(res.categories.len());
+    for c in &res.categories {
+        let cd = PyDict::new(py);
+        cd.set_item("observed", c.observed)?;
+        cd.set_item("expected_prop", c.expected_prop)?;
+        cd.set_item("post_mean_prop", c.post_mean_prop)?;
+        cd.set_item("ci_lower_prop", c.ci_lower_prop)?;
+        cd.set_item("ci_upper_prop", c.ci_upper_prop)?;
+        cats.push(cd);
+    }
+    d.set_item("categories", cats)?;
+    Ok(d)
+}
+
+/// Exact Bayesian Contingency Table Test (`BayesFactor::contingencyTableBF`).
+#[pyfunction]
+#[pyo3(signature = (counts, rows, cols, sampling="poisson", prior_concentration=1.0, posterior_samples=10000, ci_level=0.95, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn py_contingency_table_bf<'py>(
+    py: Python<'py>,
+    counts: Vec<usize>,
+    rows: usize,
+    cols: usize,
+    sampling: &str,
+    prior_concentration: f64,
+    posterior_samples: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let samp = match sampling {
+        "poisson" => ContingencySampling::Poisson,
+        "jointMulti" | "joint_multinomial" | "joint-multinomial" => {
+            ContingencySampling::JointMultinomial
+        }
+        "indepMultiRows" | "indep_rows" | "rows" => {
+            ContingencySampling::IndependentMultinomialRows
+        }
+        "indepMultiCols" | "indep_cols" | "cols" => {
+            ContingencySampling::IndependentMultinomialCols
+        }
+        "hypergeom" | "hypergeometric" => ContingencySampling::Hypergeometric,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid sampling '{other}'. Expected 'poisson', 'jointMulti', 'indepMultiRows', 'indepMultiCols', or 'hypergeom'."
+            )))
+        }
+    };
+    let res = py
+        .allow_threads(|| {
+            contingency_table_bf(
+                &counts,
+                rows,
+                cols,
+                samp,
+                prior_concentration,
+                posterior_samples,
+                ci_level,
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("rows", res.rows)?;
+    d.set_item("cols", res.cols)?;
+    d.set_item("total_count", res.total_count)?;
+    d.set_item("prior_concentration", res.prior_concentration)?;
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf01", res.bf01)?;
+    match &res.log_odds_ratio {
+        Some(s) => d.set_item("log_odds_ratio", odds_summary_to_py(py, s)?)?,
+        None => d.set_item("log_odds_ratio", py.None())?,
+    }
+    match &res.cramers_v {
+        Some(s) => d.set_item("cramers_v", odds_summary_to_py(py, s)?)?,
+        None => d.set_item("cramers_v", py.None())?,
+    }
+    Ok(d)
+}
+
+/// Deterministic Exact Bayesian A/B Test (`abtest::ab_test`).
+#[pyfunction]
+#[pyo3(signature = (y1, n1, y2, n2, mu_psi=0.0, sigma_psi=1.0, mu_beta=0.0, sigma_beta=1.0, prior_probs=None, ci_level=0.95))]
+#[allow(clippy::too_many_arguments)]
+fn py_ab_test_bf<'py>(
+    py: Python<'py>,
+    y1: usize,
+    n1: usize,
+    y2: usize,
+    n2: usize,
+    mu_psi: f64,
+    sigma_psi: f64,
+    mu_beta: f64,
+    sigma_beta: f64,
+    prior_probs: Option<[f64; 4]>,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let prior = AbTestPrior {
+        mu_psi,
+        sigma_psi,
+        mu_beta,
+        sigma_beta,
+        prior_probs: prior_probs.unwrap_or([0.0, 0.25, 0.25, 0.5]),
+    };
+    let res = py
+        .allow_threads(|| ab_test_bf(y1, n1, y2, n2, &prior, ci_level))
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("log_bf_plus_0", res.log_bf_plus_0)?;
+    d.set_item("log_bf_minus_0", res.log_bf_minus_0)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf_plus_0", res.bf_plus_0)?;
+    d.set_item("bf_minus_0", res.bf_minus_0)?;
+    d.set_item("post_probs", res.post_probs.to_vec())?;
+    d.set_item("psi_mean", res.psi_mean)?;
+    d.set_item("psi_sd", res.psi_sd)?;
+    d.set_item("psi_median", res.psi_median)?;
+    d.set_item("psi_ci_lower", res.psi_ci_lower)?;
+    d.set_item("psi_ci_upper", res.psi_ci_upper)?;
+    Ok(d)
+}
+
+/// Exact Bayesian Pearson correlation from `(r, n)` (Ly et al., 2016).
+#[pyfunction]
+#[pyo3(signature = (r, n, kappa=1.0, alternative="two-sided", ci_level=0.95))]
+fn py_pearson_bf_from_stat<'py>(
+    py: Python<'py>,
+    r: f64,
+    n: usize,
+    kappa: f64,
+    alternative: &str,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| pearson_bf_from_stat(r, n, kappa, alt, ci_level))
+        .map_err(to_py_err)?;
+    corr_result_to_py(py, &res)
+}
+
+/// Exact Bayesian Pearson correlation on raw vectors `(x, y)`.
+#[pyfunction]
+#[pyo3(signature = (x, y, kappa=1.0, alternative="two-sided", ci_level=0.95))]
+fn py_pearson_bf<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    kappa: f64,
+    alternative: &str,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| pearson_bf(&x, &y, kappa, alt, ci_level))
+        .map_err(to_py_err)?;
+    corr_result_to_py(py, &res)
+}
+
+/// Exact Bayesian Kendall's tau correlation from `(tau, n)` (van Doorn et al., 2018).
+#[pyfunction]
+#[pyo3(signature = (tau, n, kappa=1.0, alternative="two-sided", ci_level=0.95))]
+fn py_kendall_bf_from_stat<'py>(
+    py: Python<'py>,
+    tau: f64,
+    n: usize,
+    kappa: f64,
+    alternative: &str,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| kendall_bf_from_stat(tau, n, kappa, alt, ci_level))
+        .map_err(to_py_err)?;
+    corr_result_to_py(py, &res)
+}
+
+/// Exact Bayesian Kendall's tau correlation on raw vectors `(x, y)`.
+#[pyfunction]
+#[pyo3(signature = (x, y, kappa=1.0, alternative="two-sided", ci_level=0.95))]
+fn py_kendall_bf<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    kappa: f64,
+    alternative: &str,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| kendall_bf(&x, &y, kappa, alt, ci_level))
+        .map_err(to_py_err)?;
+    corr_result_to_py(py, &res)
+}
+
+/// Parallel Latent-Normal Gibbs Bayesian Spearman's rho correlation (van Doorn et al., 2020).
+#[pyfunction]
+#[pyo3(signature = (x, y, kappa=1.0, alternative="two-sided", n_samples=1000, n_chains=4, ci_level=0.95, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn py_spearman_bf<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    kappa: f64,
+    alternative: &str,
+    n_samples: usize,
+    n_chains: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let res = py
+        .allow_threads(|| spearman_bf(&x, &y, kappa, alt, n_samples, n_chains, ci_level, seed))
+        .map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("stat", res.stat)?;
+    d.set_item("n", res.n)?;
+    d.set_item("kappa", res.kappa)?;
+    d.set_item("log_bf10", res.log_bf10)?;
+    d.set_item("bf10", res.bf10)?;
+    d.set_item("bf01", res.bf01)?;
+    d.set_item("r_hat", res.r_hat)?;
+    d.set_item("post_median", res.post_median)?;
+    d.set_item("ci_lower", res.ci_lower)?;
+    d.set_item("ci_upper", res.ci_upper)?;
+    d.set_item("ci_level", res.ci_level)?;
+    Ok(d)
+}
+
+/// Bayesian Linear Regression with BMA (`BAS::bas.lm` equivalent).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_cols,
+    names=None,
+    prior="jzs",
+    rscale=0.354,
+    alpha=3.0,
+    model_prior="beta-binomial",
+    mp_alpha=1.0,
+    mp_beta=1.0,
+    mp_prob=0.5,
+    mp_u=1.0,
+    mp_lambda=1.0,
+    include_always=None,
+    exact_max_p=16,
+    mcmc_iterations=10000,
+    mcmc_chains=4,
+    seed=42,
+    ci_level=0.95
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_bas_lm<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    x_cols: Vec<Vec<f64>>,
+    names: Option<Vec<String>>,
+    prior: &str,
+    rscale: f64,
+    alpha: f64,
+    model_prior: &str,
+    mp_alpha: f64,
+    mp_beta: f64,
+    mp_prob: f64,
+    mp_u: f64,
+    mp_lambda: f64,
+    include_always: Option<Vec<usize>>,
+    exact_max_p: usize,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    seed: u64,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p = x_cols.len();
+    let pred_names = names.unwrap_or_else(|| (1..=p).map(|i| format!("x{i}")).collect());
+    let lin_prior = match prior {
+        "jzs" | "JZS" => BasLinearPrior::Jzs { rscale },
+        "g-prior" | "g_prior" | "gPrior" => BasLinearPrior::GPrior { alpha },
+        "hyper-g" | "hyper_g" | "hyperG" => BasLinearPrior::HyperG { alpha },
+        "hyper-g-n" | "hyper_g_n" | "hyperGN" => BasLinearPrior::HyperGN { alpha },
+        "hyper-g-laplace" | "hyper_g_laplace" | "hyperGLaplace" => {
+            BasLinearPrior::HyperGLaplace { alpha }
+        }
+        "eb-local" | "eb_local" | "EB-local" | "ebLocal" => BasLinearPrior::EbLocal,
+        "bic" | "BIC" => BasLinearPrior::Bic,
+        "aic" | "AIC" => BasLinearPrior::Aic,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid bas_lm prior '{other}'. Expected 'jzs', 'g-prior', 'hyper-g', 'hyper-g-n', 'hyper-g-laplace', 'eb-local', 'bic', or 'aic'."
+            )))
+        }
+    };
+    let mp = parse_bas_model_prior(model_prior, mp_alpha, mp_beta, mp_prob, mp_u, mp_lambda)?;
+    let cfg = BasLinearConfig {
+        prior: lin_prior,
+        model_prior: mp,
+        include_always: include_always.unwrap_or_default(),
+        exact_max_p,
+        mcmc_iterations,
+        mcmc_chains,
+        seed,
+        credible_interval: ci_level,
+    };
+    let res = py
+        .allow_threads(|| bas_lm(&y, &x_cols, &pred_names, &cfg))
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("n", res.n)?;
+    out.set_item("n_predictors", res.n_predictors)?;
+    out.set_item("n_models_evaluated", res.n_models_evaluated)?;
+    out.set_item("exact", res.exact)?;
+    out.set_item("models", bas_models_to_py(py, &res.models)?)?;
+    out.set_item("coefficients", bas_coeffs_to_py(py, &res.coefficients)?)?;
+    Ok(out)
+}
+
+/// Bayesian Logistic Regression with BMA (`BAS::bas.glm(..., family=binomial())` equivalent).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_cols,
+    names=None,
+    prior="cch",
+    alpha=1.0,
+    beta=2.0,
+    s=0.0,
+    g=0.0,
+    model_prior="beta-binomial",
+    mp_alpha=1.0,
+    mp_beta=1.0,
+    mp_prob=0.5,
+    mp_u=1.0,
+    mp_lambda=1.0,
+    include_always=None,
+    exact_max_p=13,
+    mcmc_iterations=5000,
+    mcmc_chains=4,
+    seed=42,
+    ci_level=0.95
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_bas_glm_logistic<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    x_cols: Vec<Vec<f64>>,
+    names: Option<Vec<String>>,
+    prior: &str,
+    alpha: f64,
+    beta: f64,
+    s: f64,
+    g: f64,
+    model_prior: &str,
+    mp_alpha: f64,
+    mp_beta: f64,
+    mp_prob: f64,
+    mp_u: f64,
+    mp_lambda: f64,
+    include_always: Option<Vec<usize>>,
+    exact_max_p: usize,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    seed: u64,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p = x_cols.len();
+    let pred_names = names.unwrap_or_else(|| (1..=p).map(|i| format!("x{i}")).collect());
+    let log_prior = match prior {
+        "cch" | "CCH" => BasLogisticPrior::Cch { alpha, beta, s },
+        "robust" => BasLogisticPrior::Robust,
+        "intrinsic" => BasLogisticPrior::Intrinsic,
+        "beta-prime" | "beta_prime" | "beta.prime" | "betaPrime" => BasLogisticPrior::BetaPrime,
+        "g-prior" | "g_prior" | "g.prior" | "gPrior" => BasLogisticPrior::GPrior { g },
+        "eb-local" | "eb_local" | "EB.local" | "EB-local" | "ebLocal" => BasLogisticPrior::EbLocal,
+        "bic" | "BIC" => BasLogisticPrior::Bic,
+        "aic" | "AIC" => BasLogisticPrior::Aic,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid bas_glm_logistic prior '{other}'. Expected 'cch', 'robust', 'intrinsic', 'beta-prime', 'g-prior', 'eb-local', 'bic', or 'aic'."
+            )))
+        }
+    };
+    let mp = parse_bas_model_prior(model_prior, mp_alpha, mp_beta, mp_prob, mp_u, mp_lambda)?;
+    let cfg = BasLogisticConfig {
+        prior: log_prior,
+        model_prior: mp,
+        include_always: include_always.unwrap_or_default(),
+        exact_max_p,
+        mcmc_iterations,
+        mcmc_chains,
+        seed,
+        credible_interval: ci_level,
+    };
+    let res = py
+        .allow_threads(|| bas_glm_logistic(&y, &x_cols, &pred_names, &cfg))
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("n", res.n)?;
+    out.set_item("n_predictors", res.n_predictors)?;
+    out.set_item("n_models_evaluated", res.n_models_evaluated)?;
+    out.set_item("exact", res.exact)?;
+    out.set_item("models", bas_models_to_py(py, &res.models)?)?;
+    out.set_item("coefficients", bas_coeffs_to_py(py, &res.coefficients)?)?;
+    Ok(out)
+}
+
+/// Single linear model Bayes factor (`lmBF`) against the intercept-only null model.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    fixed_factors,
+    random_factors,
+    covariates,
+    terms,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    method="auto",
+    iterations=10000,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_lm_bf<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    fixed_factors: BTreeMap<String, Vec<String>>,
+    random_factors: BTreeMap<String, Vec<String>>,
+    covariates: BTreeMap<String, Vec<f64>>,
+    terms: Vec<Vec<String>>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    method: &str,
+    iterations: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let int_method = parse_method(method)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let cfg = LmBfConfig {
+        method: int_method,
+        iterations,
+        seed,
+    };
+
+    let res = py
+        .allow_threads(|| lm_bf(&dt, &term_objs, &rscales, &cfg))
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("log_bf10", res.log_bf10)?;
+    out.set_item("bf10", res.log_bf10.exp())?;
+    out.set_item("rel_error", res.rel_error)?;
+    out.set_item("backend", res.backend)?;
+    Ok(out)
+}
+
+/// Full parallel Bayesian ANOVA / ANCOVA / RM-ANOVA.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    fixed_factors,
+    random_factors,
+    covariates,
+    terms,
+    nuisance_flags,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    model_prior="uniform",
+    prior_alpha=1.0,
+    prior_beta=1.0,
+    prior_p=0.5,
+    enforce_marginality=true,
+    method="auto",
+    iterations=10000,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_anova_bf<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    fixed_factors: BTreeMap<String, Vec<String>>,
+    random_factors: BTreeMap<String, Vec<String>>,
+    covariates: BTreeMap<String, Vec<f64>>,
+    terms: Vec<Vec<String>>,
+    nuisance_flags: Vec<bool>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    model_prior: &str,
+    prior_alpha: f64,
+    prior_beta: f64,
+    prior_p: f64,
+    enforce_marginality: bool,
+    method: &str,
+    iterations: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let int_method = parse_method(method)?;
+    let mp = parse_model_prior(model_prior, prior_alpha, prior_beta, prior_p)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let cfg = AnovaConfig {
+        model_prior: mp,
+        enforce_marginality,
+        lm_config: LmBfConfig {
+            method: int_method,
+            iterations,
+            seed,
+        },
+    };
+
+    let res = py
+        .allow_threads(|| anova_bf(&dt, &term_objs, &nuisance_flags, &rscales, &cfg))
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    let mut py_models = Vec::with_capacity(res.models.len());
+    for m in &res.models {
+        let md = PyDict::new(py);
+        md.set_item("label", &m.label)?;
+        md.set_item("prior_prob", m.prior_prob)?;
+        md.set_item("post_prob", m.post_prob)?;
+        md.set_item("bf_m", m.bf_m)?;
+        md.set_item("log_bf10", m.log_bf10)?;
+        md.set_item("bf10", m.bf10)?;
+        md.set_item("rel_error", m.rel_error)?;
+        py_models.push(md);
+    }
+    out.set_item("models", py_models)?;
+
+    let map_effects = |effs: &[EffectsRow]| -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut v = Vec::with_capacity(effs.len());
+        for e in effs {
+            let ed = PyDict::new(py);
+            ed.set_item("effect", &e.effect)?;
+            ed.set_item("p_incl", e.p_incl)?;
+            ed.set_item("p_excl", e.p_excl)?;
+            ed.set_item("p_incl_data", e.p_incl_data)?;
+            ed.set_item("p_excl_data", e.p_excl_data)?;
+            ed.set_item("bf_incl", e.bf_incl)?;
+            v.push(ed);
+        }
+        Ok(v)
+    };
+    out.set_item("effects_all_models", map_effects(&res.effects_all_models)?)?;
+    out.set_item(
+        "effects_matched_models",
+        map_effects(&res.effects_matched_models)?,
+    )?;
+
+    Ok(out)
+}
+
+/// Parallel Gibbs posterior sampling for a specific JZS linear model.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    fixed_factors,
+    random_factors,
+    covariates,
+    terms,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    iterations=4000,
+    n_chains=4,
+    ci_level=0.95,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_sample_posterior<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    fixed_factors: BTreeMap<String, Vec<String>>,
+    random_factors: BTreeMap<String, Vec<String>>,
+    covariates: BTreeMap<String, Vec<f64>>,
+    terms: Vec<Vec<String>>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    iterations: usize,
+    n_chains: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+
+    let post = py
+        .allow_threads(|| {
+            let design = MaximalDesign::build(&dt, &term_objs, &rscales)?;
+            let idx: Vec<usize> = (0..term_objs.len()).collect();
+            sample_posterior(&design, &idx, iterations, n_chains, ci_level, seed)
+        })
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    let mut sums = Vec::with_capacity(post.summaries.len());
+    for s in &post.summaries {
+        let sd = PyDict::new(py);
+        sd.set_item("name", &s.name)?;
+        sd.set_item("mean", s.mean)?;
+        sd.set_item("sd", s.sd)?;
+        sd.set_item("median", s.median)?;
+        sd.set_item("ci_lower", s.ci_lower)?;
+        sd.set_item("ci_upper", s.ci_upper)?;
+        sums.push(sd);
+    }
+    out.set_item("summaries", sums)?;
+    out.set_item("r_squared_mean", post.r_squared_mean)?;
+    out.set_item("r_squared_ci_lower", post.r_squared_ci_lower)?;
+    out.set_item("r_squared_ci_upper", post.r_squared_ci_upper)?;
+    out.set_item("n_samples", post.n_samples)?;
+    Ok(out)
+}
+
+/// Diagnostic: evaluate exact conditional `log h(g)` and `log h(g) + log p(g)` at `log_g`
+/// via both dense Cholesky and (when applicable) the Schur-complement fast path.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    fixed_factors,
+    random_factors,
+    covariates,
+    terms,
+    log_g,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_eval_log_integrand<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    fixed_factors: BTreeMap<String, Vec<String>>,
+    random_factors: BTreeMap<String, Vec<String>>,
+    covariates: BTreeMap<String, Vec<f64>>,
+    terms: Vec<Vec<String>>,
+    log_g: Vec<f64>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let design = MaximalDesign::build(&dt, &term_objs, &rscales).map_err(to_py_err)?;
+    let idx: Vec<usize> = (0..term_objs.len()).collect();
+    let sub = design.slice_submodel(&idx);
+    let mut g_labels: Vec<String> = Vec::new();
+    for &ti in &sub.term_indices {
+        if design.blocks[ti].kind != TermKind::Continuous {
+            g_labels.push(design.blocks[ti].term.label());
+        }
+    }
+    if sub.p_cont > 0 {
+        g_labels.push("continuous".to_string());
+    }
+    let eval = SubModelEvaluator::new(sub);
+    if log_g.len() != eval.dim() {
+        return Err(PyValueError::new_err(format!(
+            "log_g length {} != model g-block count {} ({:?})",
+            log_g.len(),
+            eval.dim(),
+            g_labels
+        )));
+    }
+    let log_h_dense = eval.eval_dense(&log_g);
+    let log_h_schur = eval
+        .suff
+        .schur
+        .as_ref()
+        .map(|sc| eval.eval_schur(sc, &log_g));
+    let log_target = eval.log_target(&log_g);
+
+    let out = PyDict::new(py);
+    out.set_item("g_labels", g_labels)?;
+    out.set_item("backend", eval.backend_name())?;
+    out.set_item("log_h_dense", log_h_dense)?;
+    out.set_item("log_h_schur", log_h_schur)?;
+    out.set_item("log_target", log_target)?;
+    Ok(out)
+}
+
+/// Bayesian post-hoc pairwise comparisons with optional Westfall-Johnson-Utts multiplicity correction.
+#[pyfunction]
+#[pyo3(signature = (y, factor_vals, paired=false, null_control=true, rscale=0.7071067811865476))]
+fn py_post_hoc_comparisons<'py>(
+    py: Python<'py>,
+    y: Vec<f64>,
+    factor_vals: Vec<String>,
+    paired: bool,
+    null_control: bool,
+    rscale: f64,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut dt = DataTable::new(y).map_err(to_py_err)?;
+    dt.add_factor("factor", &factor_vals, FactorKind::Fixed)
+        .map_err(to_py_err)?;
+    let rows = py
+        .allow_threads(|| post_hoc_comparisons(&dt, "factor", paired, null_control, rscale))
+        .map_err(to_py_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let d = PyDict::new(py);
+        d.set_item("level_1", &r.level_1)?;
+        d.set_item("level_2", &r.level_2)?;
+        d.set_item("prior_odds", r.prior_odds)?;
+        d.set_item("post_odds", r.post_odds)?;
+        d.set_item("log_bf10_uncorrected", r.log_bf10_uncorrected)?;
+        d.set_item("bf10_uncorrected", r.bf10_uncorrected)?;
+        d.set_item("rel_error", r.rel_error)?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+#[pymodule]
+fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(py_ttest_bf_from_stat, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ttest_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_informed_ttest_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_equivalence_ttest_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wilcoxon_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binomial_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_multinomial_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_contingency_table_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ab_test_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pearson_bf_from_stat, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pearson_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kendall_bf_from_stat, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kendall_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_spearman_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_bas_lm, m)?)?;
+    m.add_function(wrap_pyfunction!(py_bas_glm_logistic, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lm_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_anova_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sample_posterior, m)?)?;
+    m.add_function(wrap_pyfunction!(py_eval_log_integrand, m)?)?;
+    m.add_function(wrap_pyfunction!(py_post_hoc_comparisons, m)?)?;
+    Ok(())
+}

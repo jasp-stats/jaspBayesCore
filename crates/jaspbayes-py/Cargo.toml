@@ -1,0 +1,15 @@
+[package]
+name = "jaspbayes-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Python bindings for jaspbayes-core (high-performance JZS Bayes Factors)"
+
+[lib]
+name = "_jaspbayes_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+jaspbayes-core = { path = "../jaspbayes-core" }
+pyo3.workspace = true

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jaspbayes-core",
+    "crates/jaspbayes-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["jaspbayes-rs contributors"]
+repository = "https://github.com/YOUR_ORG/jaspbayes-rs"
+description = "High-performance Rust implementation of JZS Bayes Factors (t-tests, ANOVA, ANCOVA, Repeated Measures ANOVA) with Python bindings"
+
+[workspace.dependencies]
+nalgebra = "0.33"
+rayon = "1.10"
+rand = "0.8"
+rand_chacha = "0.3"
+rand_distr = "0.4"
+statrs = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

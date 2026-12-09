@@ -1,0 +1,257 @@
+//! Golden & mathematical verification tests for Tier 1 JASP Bayesian modules:
+//! - Bayesian Equivalence T-Tests (`jaspEquivalenceTTests`)
+//! - Bayesian Frequencies: Binomial, Multinomial, Contingency Tables, A/B Test (`jaspFrequencies`)
+//! - Bayesian Correlations: Pearson `r`, Kendall's `tau`, Spearman's `rho` (`bstats` / `jaspRegression`)
+//! - Bayesian Linear & Logistic Regression / BMA (`BAS::bas.lm`, `BAS::bas.glm`)
+
+use jaspbayes_core::*;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use rand_distr::{Distribution, Normal};
+
+#[test]
+fn golden_equivalence_ttest() {
+    // Near-zero t = 0.2, n = 50, interval [-0.3, 0.3], default Cauchy r = sqrt(2)/2
+    let res = equivalence_ttest_bf_from_stat(
+        0.2,
+        50,
+        None,
+        -0.3,
+        0.3,
+        EffectSizePrior::DefaultCauchy {
+            rscale: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        Alternative::TwoSided,
+    )
+    .unwrap();
+    assert!((res.prior_prob_in + res.prior_prob_out - 1.0).abs() < 1e-12);
+    assert!((res.post_prob_in + res.post_prob_out - 1.0).abs() < 1e-12);
+    assert!((res.bf_in_out - res.bf_in_all / res.bf_out_all).abs() < 1e-12);
+    assert!(
+        res.bf_in_out > 10.0,
+        "Expected strong evidence for equivalence when t=0.2, n=50; got {}",
+        res.bf_in_out
+    );
+
+    // Informed normal prior & one-sided equivalence
+    let res_norm = equivalence_ttest_bf_from_stat(
+        0.1,
+        40,
+        Some(40),
+        0.0,
+        0.25,
+        EffectSizePrior::InformedNormal { mean: 0.2, sd: 0.5 },
+        Alternative::Greater,
+    )
+    .unwrap();
+    assert!((res_norm.prior_prob_in + res_norm.prior_prob_out - 1.0).abs() < 1e-12);
+    assert!((res_norm.post_prob_in + res_norm.post_prob_out - 1.0).abs() < 1e-12);
+    assert!(res_norm.bf_in_out.is_finite() && res_norm.bf_in_out > 1.0);
+}
+
+#[test]
+fn golden_binomial_and_multinomial() {
+    // Exact Binomial: k = 7, n = 10, theta0 = 0.5, Beta(1, 1):
+    // BF10 = Beta(8, 4) / (Beta(1, 1) * 0.5^10) = (7! 3! / 11!) * 1024 = 1024 / 1320 = 128 / 165
+    let res = binomial_bf(7, 10, 0.5, 1.0, 1.0, Alternative::TwoSided, 0.95).unwrap();
+    let expected = 128.0 / 165.0;
+    assert!(
+        (res.bf10 - expected).abs() < 1e-12,
+        "Binomial BF10 mismatch: {} vs {}",
+        res.bf10,
+        expected
+    );
+
+    // Exact Multinomial: counts = [10, 20, 30], Dirichlet(1, 1, 1), uniform null (1/3, 1/3, 1/3)
+    let mres = multinomial_bf(&[10, 20, 30], &[1.0, 1.0, 1.0], &[1.0, 1.0, 1.0], 0.95).unwrap();
+    assert!((mres.bf10 - 6.308943377149794).abs() < 1e-11);
+    assert_eq!(mres.total_count, 60);
+    let prop_sum: f64 = mres.categories.iter().map(|c| c.post_mean_prop).sum();
+    assert!((prop_sum - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn golden_contingency_tables_all_four_plans() {
+    // Classic 2x2 table [10, 2; 3, 12]
+    let counts = [10, 2, 3, 12];
+    for sampling in [
+        ContingencySampling::Poisson,
+        ContingencySampling::JointMultinomial,
+        ContingencySampling::IndependentMultinomialRows,
+        ContingencySampling::IndependentMultinomialCols,
+        ContingencySampling::Hypergeometric,
+    ] {
+        let res = contingency_table_bf(&counts, 2, 2, sampling, 1.0, 2000, 0.95, 42).unwrap();
+        assert!(
+            res.log_bf10.is_finite() && res.bf10 > 20.0,
+            "Expected strong association for {:?}, got BF10={}",
+            sampling,
+            res.bf10
+        );
+        let lor = res.log_odds_ratio.as_ref().unwrap();
+        assert!(
+            lor.median > 1.5,
+            "Expected positive log OR, got {}",
+            lor.median
+        );
+    }
+}
+
+#[test]
+fn golden_ab_test() {
+    let prior = AbTestPrior::default();
+    let res = ab_test_bf(10, 50, 25, 50, &prior, 0.95).unwrap();
+    assert!(
+        res.bf10 > 10.0,
+        "Expected strong H1 evidence, got {}",
+        res.bf10
+    );
+    assert!(res.bf_plus_0 > res.bf10);
+    assert!(res.bf_minus_0 < 0.2);
+    let sum_p: f64 = res.post_probs.iter().sum();
+    assert!((sum_p - 1.0).abs() < 1e-12);
+    assert!(res.psi_mean > 0.8 && res.psi_ci_lower > 0.2);
+}
+
+#[test]
+fn golden_jasp_correlations_pearson_kendall_spearman() {
+    // Exact JASP `jaspRegression/tests/testthat/test-correlationbayesian.R` golden values!
+    let p_res =
+        pearson_bf_from_stat(0.657010063712354, 100, 1.5, Alternative::TwoSided, 0.95).unwrap();
+    let jasp_pearson = 71191291327.7135_f64;
+    let rel_err_p = (p_res.bf10 - jasp_pearson).abs() / jasp_pearson;
+    assert!(
+        rel_err_p < 1e-10,
+        "Pearson BF10 vs JASP golden: {} vs {} (rel_err={})",
+        p_res.bf10,
+        jasp_pearson,
+        rel_err_p
+    );
+
+    let k_res =
+        kendall_bf_from_stat(0.503030303030303, 100, 1.5, Alternative::TwoSided, 0.95).unwrap();
+    let jasp_kendall = 78878934747.8062_f64;
+    let rel_err_k = (k_res.bf10 - jasp_kendall).abs() / jasp_kendall;
+    assert!(
+        rel_err_k < 1e-10,
+        "Kendall BF10 vs JASP golden: {} vs {} (rel_err={})",
+        k_res.bf10,
+        jasp_kendall,
+        rel_err_k
+    );
+
+    // Parallel latent-normal Gibbs Spearman correlation on correlated data
+    let mut rng = ChaCha8Rng::seed_from_u64(123);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let n = 45usize;
+    let mut x = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        let u = norm.sample(&mut rng);
+        x.push(u);
+        y.push(0.75 * u + 0.66 * norm.sample(&mut rng));
+    }
+    let s_res = spearman_bf(&x, &y, 1.0, Alternative::TwoSided, 600, 4, 0.95, 42).unwrap();
+    assert!(
+        s_res.r_hat < 1.05,
+        "Spearman R-hat too high: {}",
+        s_res.r_hat
+    );
+    assert!(
+        s_res.bf10 > 100.0,
+        "Expected strong Spearman BF10, got {}",
+        s_res.bf10
+    );
+    assert!(s_res.ci_lower > 0.3 && s_res.ci_upper > s_res.post_median);
+}
+
+#[test]
+fn golden_bas_linear_and_logistic() {
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let n = 60usize;
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut x3 = Vec::with_capacity(n);
+    let mut y_lin = Vec::with_capacity(n);
+    let mut y_bin = Vec::with_capacity(n);
+
+    for _ in 0..n {
+        let v1 = norm.sample(&mut rng);
+        let v2 = norm.sample(&mut rng);
+        let v3 = norm.sample(&mut rng);
+        x1.push(v1);
+        x2.push(v2);
+        x3.push(v3);
+        y_lin.push(1.5 + 1.2 * v1 - 0.9 * v2 + 0.8 * norm.sample(&mut rng));
+        let eta: f64 = -0.2 + 1.5 * v1 - 1.2 * v2;
+        let p = 1.0 / (1.0 + (-eta).exp());
+        y_bin.push(if norm.sample(&mut rng) < (p - 0.5) * 3.0 {
+            1.0
+        } else {
+            0.0
+        });
+    }
+
+    let names = vec!["x1".into(), "x2".into(), "x3".into()];
+    let x_cols = vec![x1.clone(), x2.clone(), x3.clone()];
+
+    // All 8 BAS linear priors
+    for prior in [
+        BasLinearPrior::Jzs { rscale: 0.354 },
+        BasLinearPrior::GPrior { alpha: n as f64 },
+        BasLinearPrior::HyperG { alpha: 3.0 },
+        BasLinearPrior::HyperGN { alpha: 3.0 },
+        BasLinearPrior::HyperGLaplace { alpha: 3.0 },
+        BasLinearPrior::EbLocal,
+        BasLinearPrior::Bic,
+        BasLinearPrior::Aic,
+    ] {
+        let cfg = BasLinearConfig {
+            prior,
+            model_prior: BasModelPrior::Uniform,
+            ..Default::default()
+        };
+        let res = bas_lm(&y_lin, &x_cols, &names, &cfg).unwrap();
+        assert_eq!(res.n_models_evaluated, 8);
+        assert!(res.exact);
+        let sum_pp: f64 = res.models.iter().map(|m| m.post_prob).sum();
+        assert!((sum_pp - 1.0).abs() < 1e-12);
+        // True model x1 + x2 should be top model across all priors!
+        assert_eq!(
+            res.models[0].predictors,
+            vec![0, 1],
+            "Top linear model mismatch for {:?}",
+            prior
+        );
+    }
+
+    // All 8 BAS logistic priors
+    for prior in [
+        BasLogisticPrior::Cch {
+            alpha: 1.0,
+            beta: 2.0,
+            s: 0.0,
+        },
+        BasLogisticPrior::Robust,
+        BasLogisticPrior::Intrinsic,
+        BasLogisticPrior::BetaPrime,
+        BasLogisticPrior::GPrior { g: n as f64 },
+        BasLogisticPrior::EbLocal,
+        BasLogisticPrior::Bic,
+        BasLogisticPrior::Aic,
+    ] {
+        let cfg = BasLogisticConfig {
+            prior,
+            model_prior: BasModelPrior::Uniform,
+            ..Default::default()
+        };
+        let res = bas_glm_logistic(&y_bin, &x_cols, &names, &cfg).unwrap();
+        assert_eq!(res.n_models_evaluated, 8);
+        assert!(res.exact);
+        let sum_pp: f64 = res.models.iter().map(|m| m.post_prob).sum();
+        assert!((sum_pp - 1.0).abs() < 1e-12);
+        assert!(res.coefficients[1].p_incl_given_data > 0.8);
+        assert!(res.coefficients[2].p_incl_given_data > 0.8);
+    }
+}

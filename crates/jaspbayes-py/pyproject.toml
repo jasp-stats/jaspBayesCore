@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "jaspbayes-rs"
+version = "0.1.0"
+description = "High-performance Rust implementation of JZS Bayes Factors (t-tests, ANOVA, ANCOVA, Repeated Measures ANOVA)"
+readme = "../../README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = []
+
+[tool.maturin]
+python-source = "python"
+module-name = "jaspbayes_rs._jaspbayes_rs"
+manifest-path = "Cargo.toml"
+features = ["pyo3/extension-module"]

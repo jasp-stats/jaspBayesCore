@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+*.so
+*.pyd
+*.dylib
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+Cargo.lock

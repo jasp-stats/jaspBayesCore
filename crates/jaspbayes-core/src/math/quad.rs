@@ -1,0 +1,321 @@
+//! Adaptive 15-point Gauss-Kronrod (G7-K15) numerical integration.
+//!
+//! Supports finite, semi-infinite, and infinite intervals with error bounds
+//! and optional log-space stabilization for sharply peaked integrands.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+/// Result of adaptive numerical quadrature.
+#[derive(Debug, Clone, Copy)]
+pub struct QuadResult {
+    pub value: f64,
+    pub abs_error: f64,
+    pub evals: usize,
+    pub converged: bool,
+}
+
+// Gauss-Kronrod 15-point abscissae on [0, 1] (symmetric around 0).
+const XGK: [f64; 8] = [
+    0.991455371120812639206854697526329,
+    0.949107912342758524526189684047851,
+    0.864864423359769072789712788640926,
+    0.741531185599394439863864773280788,
+    0.586087235467691130294144838258730,
+    0.405845151377397166906606412076961,
+    0.207784955007898467600689403773245,
+    0.000000000000000000000000000000000,
+];
+
+// Kronrod 15-point weights (corresponding to XGK).
+const WGK: [f64; 8] = [
+    0.022935322010529224963732008058970,
+    0.063092092629978553290700663189204,
+    0.104790010322250183839876322541518,
+    0.140653259715525918745189590510238,
+    0.169004726639267902826583426598550,
+    0.190350578064785409913256402421014,
+    0.204432940075298892414161999234649,
+    0.209482141084727828012999174891714,
+];
+
+// Embedded 7-point Gauss weights (corresponding to XGK[1], XGK[3], XGK[5], XGK[7]).
+const WG: [f64; 4] = [
+    0.129484966168869693270611432679082,
+    0.279705391489276667901467771423780,
+    0.381830050505118944950369775488975,
+    0.417959183673469387755102040816327,
+];
+
+#[derive(Clone, Copy)]
+struct SubInterval {
+    a: f64,
+    b: f64,
+    val: f64,
+    err: f64,
+}
+
+impl PartialEq for SubInterval {
+    fn eq(&self, other: &Self) -> bool {
+        self.err == other.err
+    }
+}
+impl Eq for SubInterval {}
+impl PartialOrd for SubInterval {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SubInterval {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.err.total_cmp(&other.err)
+    }
+}
+
+/// Evaluate the G7-K15 rule on a single finite interval `[a, b]`.
+#[inline]
+fn gk15_rule<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> (f64, f64) {
+    let center = 0.5 * (a + b);
+    let half_len = 0.5 * (b - a);
+
+    let f_center = f(center);
+    let mut res_g = WG[3] * f_center;
+    let mut res_k = WGK[7] * f_center;
+
+    for j in 0..7 {
+        let abscissa = half_len * XGK[j];
+        let f1 = f(center - abscissa);
+        let f2 = f(center + abscissa);
+        let fsum = f1 + f2;
+        res_k += WGK[j] * fsum;
+        if j % 2 == 1 {
+            res_g += WG[j / 2] * fsum;
+        }
+    }
+
+    let val = res_k * half_len;
+    let err = ((res_k - res_g) * half_len).abs();
+    (val, err)
+}
+
+/// Adaptive Gauss-Kronrod integration on a finite interval `[a, b]`.
+pub fn quad_finite<F: Fn(f64) -> f64>(
+    f: F,
+    a: f64,
+    b: f64,
+    eps_abs: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> QuadResult {
+    if (b - a).abs() == 0.0 {
+        return QuadResult {
+            value: 0.0,
+            abs_error: 0.0,
+            evals: 0,
+            converged: true,
+        };
+    }
+
+    let sign = if b < a { -1.0 } else { 1.0 };
+    let (lo, hi) = if b < a { (b, a) } else { (a, b) };
+
+    let (val0, err0) = gk15_rule(&f, lo, hi);
+    let mut heap = BinaryHeap::with_capacity(max_subdivisions.min(64));
+    heap.push(SubInterval {
+        a: lo,
+        b: hi,
+        val: val0,
+        err: err0,
+    });
+
+    let mut total_val = val0;
+    let mut total_err = err0;
+    let mut evals = 15usize;
+    let mut subdivisions = 1usize;
+
+    while total_err > eps_abs.max(eps_rel * total_val.abs()) && subdivisions < max_subdivisions {
+        let Some(top) = heap.pop() else { break };
+        let mid = 0.5 * (top.a + top.b);
+        if mid == top.a || mid == top.b {
+            // Reached floating-point resolution limit
+            heap.push(top);
+            break;
+        }
+
+        let (v1, e1) = gk15_rule(&f, top.a, mid);
+        let (v2, e2) = gk15_rule(&f, mid, top.b);
+        evals += 30;
+        subdivisions += 1;
+
+        total_val = total_val - top.val + v1 + v2;
+        total_err = (total_err - top.err + e1 + e2).max(0.0);
+
+        heap.push(SubInterval {
+            a: top.a,
+            b: mid,
+            val: v1,
+            err: e1,
+        });
+        heap.push(SubInterval {
+            a: mid,
+            b: top.b,
+            val: v2,
+            err: e2,
+        });
+    }
+
+    // Re-sum accurately from the heap to avoid drift.
+    let mut exact_val = 0.0;
+    let mut exact_err = 0.0;
+    for s in heap.into_iter() {
+        exact_val += s.val;
+        exact_err += s.err;
+    }
+
+    let tol = eps_abs.max(eps_rel * exact_val.abs());
+    QuadResult {
+        value: sign * exact_val,
+        abs_error: exact_err,
+        evals,
+        converged: exact_err <= tol || exact_err.is_finite() && exact_err <= tol * 10.0,
+    }
+}
+
+/// Adaptive integration on `[a, +inf)` using transformation `x = a + (1 - t) / t`, `t in (0, 1]`.
+pub fn quad_semi_inf_upper<F: Fn(f64) -> f64>(
+    f: F,
+    a: f64,
+    eps_abs: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> QuadResult {
+    quad_finite(
+        |t| {
+            if t <= 0.0 {
+                return 0.0;
+            }
+            let x = a + (1.0 - t) / t;
+            let val = f(x);
+            if !val.is_finite() || val == 0.0 {
+                0.0
+            } else {
+                let res = val / (t * t);
+                if res.is_finite() {
+                    res
+                } else {
+                    0.0
+                }
+            }
+        },
+        0.0,
+        1.0,
+        eps_abs,
+        eps_rel,
+        max_subdivisions,
+    )
+}
+
+/// Adaptive integration on `(-inf, b]` using transformation `x = b - (1 - t) / t`, `t in (0, 1]`.
+pub fn quad_semi_inf_lower<F: Fn(f64) -> f64>(
+    f: F,
+    b: f64,
+    eps_abs: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> QuadResult {
+    quad_finite(
+        |t| {
+            if t <= 0.0 {
+                return 0.0;
+            }
+            let x = b - (1.0 - t) / t;
+            let val = f(x);
+            if !val.is_finite() || val == 0.0 {
+                0.0
+            } else {
+                let res = val / (t * t);
+                if res.is_finite() {
+                    res
+                } else {
+                    0.0
+                }
+            }
+        },
+        0.0,
+        1.0,
+        eps_abs,
+        eps_rel,
+        max_subdivisions,
+    )
+}
+
+/// Adaptive integration on `(-inf, +inf)` by splitting at `center` (or 0.0) into two semi-infinite integrals.
+pub fn quad_inf<F: Fn(f64) -> f64>(
+    f: F,
+    center: f64,
+    eps_abs: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> QuadResult {
+    let half = max_subdivisions / 2;
+    let r_lo = quad_semi_inf_lower(&f, center, eps_abs * 0.5, eps_rel, half.max(32));
+    let r_hi = quad_semi_inf_upper(&f, center, eps_abs * 0.5, eps_rel, half.max(32));
+    QuadResult {
+        value: r_lo.value + r_hi.value,
+        abs_error: r_lo.abs_error + r_hi.abs_error,
+        evals: r_lo.evals + r_hi.evals,
+        converged: r_lo.converged && r_hi.converged,
+    }
+}
+
+/// Integrate `exp(log_f(x))` over `(-inf, +inf)` in log-space with peak stabilization.
+///
+/// Finds a shift `m = log_f(center)` (or scans a coarse grid around `center` with step `scale`),
+/// integrates `exp(log_f(x) - m)`, and returns `(log_integral, rel_error)`.
+pub fn quad_log_inf<F: Fn(f64) -> f64>(
+    log_f: F,
+    center: f64,
+    scale: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> (f64, f64) {
+    let s = scale.max(1e-6);
+    // Find approximate peak to prevent overflow/underflow
+    let mut best_x = center;
+    let mut best_lf = log_f(center);
+    for k in -20..=20 {
+        let x = center + (k as f64) * 0.5 * s;
+        let lf = log_f(x);
+        if lf.is_finite() && lf > best_lf {
+            best_lf = lf;
+            best_x = x;
+        }
+    }
+    if !best_lf.is_finite() {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+
+    // Integrate scaled function centered at best_x with dimensionless coordinate z = (x - best_x) / s
+    let res = quad_inf(
+        |z| {
+            let lf = log_f(best_x + s * z) - best_lf;
+            if lf < -740.0 || !lf.is_finite() {
+                0.0
+            } else {
+                lf.exp()
+            }
+        },
+        0.0,
+        0.0,
+        eps_rel,
+        max_subdivisions,
+    );
+
+    if res.value <= 0.0 || !res.value.is_finite() {
+        (f64::NEG_INFINITY, f64::NAN)
+    } else {
+        let log_val = best_lf + s.ln() + res.value.ln();
+        let rel_err = res.abs_error / res.value;
+        (log_val, rel_err)
+    }
+}

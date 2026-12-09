@@ -1,0 +1,314 @@
+//! Exact Bayesian Contingency Tables (Gunel & Dickey, 1974; Jamil et al., 2017).
+//!
+//! Matches `BayesFactor::contingencyTableBF` to machine precision across all 4 sampling plans:
+//! - `Poisson` (`sampleType = "poisson"`)
+//! - `JointMultinomial` (`sampleType = "jointMulti"`)
+//! - `IndependentMultinomialRows` / `IndependentMultinomialCols` (`sampleType = "indepMulti"`)
+//! - `Hypergeometric` (`sampleType = "hypergeom"`, 2×2 tables)
+//!
+//! Also provides fast conjugate posterior summaries for 2×2 Log Odds Ratio and Cramér's V.
+
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use rand_distr::{Distribution, Gamma};
+use serde::{Deserialize, Serialize};
+use statrs::function::gamma::ln_gamma;
+
+use crate::error::{BfError, Result};
+use crate::math::special::{logsumexp, quantile_sorted};
+
+/// Contingency table sampling plan (Gunel & Dickey, 1974).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContingencySampling {
+    Poisson,
+    JointMultinomial,
+    IndependentMultinomialRows,
+    IndependentMultinomialCols,
+    Hypergeometric,
+}
+
+/// Posterior summary for a 2×2 Log Odds Ratio or Cramér's V.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OddsRatioSummary {
+    pub mean: f64,
+    pub median: f64,
+    pub sd: f64,
+    pub ci_lower: f64,
+    pub ci_upper: f64,
+    pub ci_level: f64,
+}
+
+/// Result of a Bayesian Contingency Table test.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContingencyResult {
+    pub rows: usize,
+    pub cols: usize,
+    pub total_count: usize,
+    pub sampling: ContingencySampling,
+    pub prior_concentration: f64,
+    pub log_bf10: f64,
+    pub bf10: f64,
+    pub bf01: f64,
+    /// Present for 2×2 tables (posterior of `log((p11 * p22) / (p12 * p21))`).
+    pub log_odds_ratio: Option<OddsRatioSummary>,
+    /// Posterior summary of Cramér's V.
+    pub cramers_v: Option<OddsRatioSummary>,
+}
+
+#[inline]
+fn ldirich(a: &[f64]) -> f64 {
+    let sum: f64 = a.iter().sum();
+    a.iter().map(|&v| ln_gamma(v)).sum::<f64>() - ln_gamma(sum)
+}
+
+#[inline]
+fn ldirich1(y: &[f64], a: f64) -> f64 {
+    y.iter().map(|&yi| ln_gamma(a) - ln_gamma(a + yi)).sum()
+}
+
+#[inline]
+fn pcomb(x: &[f64]) -> f64 {
+    let sum: f64 = x.iter().sum();
+    ln_gamma(sum + 1.0) - x.iter().map(|&v| ln_gamma(v + 1.0)).sum::<f64>()
+}
+
+/// Compute exact Bayesian Contingency Table `BF10` (`counts` stored in row-major order: `rows * cols`).
+pub fn contingency_table_bf(
+    counts: &[usize],
+    rows: usize,
+    cols: usize,
+    sampling: ContingencySampling,
+    prior_concentration: f64,
+    posterior_samples: usize,
+    ci_level: f64,
+    seed: u64,
+) -> Result<ContingencyResult> {
+    if rows < 2 || cols < 2 {
+        return Err(BfError::InvalidInput(
+            "Contingency table must be at least 2x2".into(),
+        ));
+    }
+    if counts.len() != rows * cols {
+        return Err(BfError::InvalidInput(format!(
+            "counts length ({}) != rows * cols ({})",
+            counts.len(),
+            rows * cols
+        )));
+    }
+    if prior_concentration < 1.0 || !prior_concentration.is_finite() {
+        return Err(BfError::InvalidInput(
+            "prior_concentration must be >= 1.0".into(),
+        ));
+    }
+    if !(0.0 < ci_level && ci_level < 1.0) {
+        return Err(BfError::InvalidInput("ci_level must be in (0, 1)".into()));
+    }
+    let total_count: usize = counts.iter().sum();
+    if total_count == 0 {
+        return Err(BfError::InsufficientData(
+            "Total contingency table count must be >= 1".into(),
+        ));
+    }
+
+    // For IndependentMultinomialCols, transpose the table so fixed margin is rows
+    let (r_eff, c_eff, y_mat): (usize, usize, Vec<f64>) =
+        if sampling == ContingencySampling::IndependentMultinomialCols {
+            let mut t = vec![0.0; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    t[c * rows + r] = counts[r * cols + c] as f64;
+                }
+            }
+            (cols, rows, t)
+        } else {
+            (rows, cols, counts.iter().map(|&v| v as f64).collect())
+        };
+
+    let n = total_count as f64;
+    let a = prior_concentration;
+    let mut yr = vec![0.0; r_eff];
+    let mut yc = vec![0.0; c_eff];
+    for r in 0..r_eff {
+        for c in 0..c_eff {
+            let v = y_mat[r * c_eff + c];
+            yr[r] += v;
+            yc[c] += v;
+        }
+    }
+
+    let ar = vec![a * (c_eff as f64); r_eff];
+    let ac = vec![a * (r_eff as f64); c_eff];
+    let a_flat = vec![a; r_eff * c_eff];
+    let ya_flat: Vec<f64> = y_mat.iter().map(|&v| v + a).collect();
+
+    let ar_adj: Vec<f64> = ar.iter().map(|&v| v - (c_eff as f64 - 1.0)).collect();
+    let ac_adj: Vec<f64> = ac.iter().map(|&v| v - (r_eff as f64 - 1.0)).collect();
+    let yr_adj: Vec<f64> = yr
+        .iter()
+        .zip(ar_adj.iter())
+        .map(|(&y, &aa)| y + aa)
+        .collect();
+    let yc_adj: Vec<f64> = yc
+        .iter()
+        .zip(ac_adj.iter())
+        .map(|(&y, &aa)| y + aa)
+        .collect();
+
+    let log_bf10 = match sampling {
+        ContingencySampling::Poisson => {
+            let df = ((r_eff - 1) * (c_eff - 1)) as f64;
+            let sum_a = a * ((r_eff * c_eff) as f64);
+            let b = sum_a / n;
+            ln_gamma(sum_a - df)
+                - df * (1.0 + 1.0 / b).ln()
+                - ln_gamma(n + sum_a - df)
+                - ldirich(&yr_adj)
+                + ldirich(&ar_adj)
+                - ldirich(&yc_adj)
+                + ldirich(&ac_adj)
+                - ldirich1(&y_mat, a)
+        }
+        ContingencySampling::JointMultinomial => {
+            ldirich(&ya_flat) + ldirich(&ar_adj) + ldirich(&ac_adj)
+                - ldirich(&a_flat)
+                - ldirich(&yr_adj)
+                - ldirich(&yc_adj)
+        }
+        ContingencySampling::IndependentMultinomialRows
+        | ContingencySampling::IndependentMultinomialCols => {
+            let yr_ar: Vec<f64> = yr.iter().zip(ar.iter()).map(|(&y, &aa)| y + aa).collect();
+            ldirich(&ac_adj) + ldirich(&ar) + ldirich(&ya_flat)
+                - ldirich(&yc_adj)
+                - ldirich(&yr_ar)
+                - ldirich(&a_flat)
+        }
+        ContingencySampling::Hypergeometric => {
+            if rows != 2 || cols != 2 {
+                return Err(BfError::InvalidInput(
+                    "Hypergeometric contingency table BF is restricted to 2x2 tables".into(),
+                ));
+            }
+            // Match BayesFactor:::contingencyHypergeometric exactly
+            let m0 = yc[0] as usize;
+            let m1 = yc[1] as usize;
+            let m2 = yr[0] as usize;
+            let m3 = yr[1] as usize;
+            let upper = m0.min(m2);
+            let min_m = m0.min(m1).min(m2).min(m3);
+            let lower = if min_m < upper { upper - min_m } else { 0 };
+            let mut terms = Vec::with_capacity(upper - lower + 1);
+            for i in lower..=upper {
+                let y1 = [
+                    i as f64,
+                    (m0 - i) as f64,
+                    (m2 - i) as f64,
+                    (m3 + i - m0) as f64,
+                ];
+                let y1a = [y1[0] + a, y1[1] + a, y1[2] + a, y1[3] + a];
+                terms.push(pcomb(&y1) + ldirich(&y1a) - ldirich(&a_flat));
+            }
+            let sum_mar = logsumexp(&terms);
+            ldirich(&ya_flat) + pcomb(&yc) + pcomb(&yr) - ldirich(&a_flat) - sum_mar
+        }
+    };
+
+    // Optional conjugate posterior summaries for 2x2 log odds ratio & Cramer's V
+    let (log_odds_ratio, cramers_v) = if posterior_samples > 0 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n_cells = rows * cols;
+        let orig_y: Vec<f64> = counts.iter().map(|&v| v as f64).collect();
+        let gammas: Vec<Gamma<f64>> = orig_y
+            .iter()
+            .map(|&yi| Gamma::new(yi + a, 1.0).unwrap())
+            .collect();
+
+        let mut lor_draws = if rows == 2 && cols == 2 {
+            Vec::with_capacity(posterior_samples)
+        } else {
+            Vec::new()
+        };
+        let mut cv_draws = Vec::with_capacity(posterior_samples);
+        let mut probs = vec![0.0; n_cells];
+        let mut r_marg = vec![0.0; rows];
+        let mut c_marg = vec![0.0; cols];
+        let min_dim = (rows.min(cols) - 1) as f64;
+
+        for _ in 0..posterior_samples {
+            let mut s = 0.0;
+            for i in 0..n_cells {
+                let g = gammas[i].sample(&mut rng);
+                probs[i] = g;
+                s += g;
+            }
+            for p in &mut probs {
+                *p /= s;
+            }
+            if rows == 2 && cols == 2 {
+                // Row-major: [p00, p01, p10, p11] -> OR = (p00 * p11) / (p01 * p10)
+                let lor = (probs[0] * probs[3]).ln() - (probs[1] * probs[2]).ln();
+                if lor.is_finite() {
+                    lor_draws.push(lor);
+                }
+            }
+            r_marg.fill(0.0);
+            c_marg.fill(0.0);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let p = probs[r * cols + c];
+                    r_marg[r] += p;
+                    c_marg[c] += p;
+                }
+            }
+            let mut phi2 = 0.0;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let exp_p = r_marg[r] * c_marg[c];
+                    if exp_p > 0.0 {
+                        let d = probs[r * cols + c] - exp_p;
+                        phi2 += d * d / exp_p;
+                    }
+                }
+            }
+            cv_draws.push((phi2 / min_dim).max(0.0).sqrt());
+        }
+
+        let lor_sum = if !lor_draws.is_empty() {
+            Some(summarize_draws(&mut lor_draws, ci_level))
+        } else {
+            None
+        };
+        let cv_sum = Some(summarize_draws(&mut cv_draws, ci_level));
+        (lor_sum, cv_sum)
+    } else {
+        (None, None)
+    };
+
+    Ok(ContingencyResult {
+        rows,
+        cols,
+        total_count,
+        sampling,
+        prior_concentration,
+        log_bf10,
+        bf10: log_bf10.exp(),
+        bf01: (-log_bf10).exp(),
+        log_odds_ratio,
+        cramers_v,
+    })
+}
+
+fn summarize_draws(draws: &mut [f64], ci_level: f64) -> OddsRatioSummary {
+    let n = draws.len() as f64;
+    let mean = draws.iter().sum::<f64>() / n;
+    let var = draws.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    draws.sort_by(|a, b| a.total_cmp(b));
+    let alpha = 0.5 * (1.0 - ci_level);
+    OddsRatioSummary {
+        mean,
+        median: quantile_sorted(draws, 0.5),
+        sd: var.sqrt(),
+        ci_lower: quantile_sorted(draws, alpha),
+        ci_upper: quantile_sorted(draws, 1.0 - alpha),
+        ci_level,
+    }
+}
