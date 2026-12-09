@@ -65,6 +65,27 @@ pub struct PosteriorSummary {
     pub ci_level: f64,
 }
 
+/// Full prior & posterior density curve, Savage-Dickey densities at `delta = 0`,
+/// and exact posterior median / equal-tailed credible interval for `delta`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PosteriorCurve {
+    pub median: f64,
+    pub ci_lower: f64,
+    pub ci_upper: f64,
+    pub ci_level: f64,
+    /// Prior density evaluated at `delta = 0` (renormalized for one-sided hypotheses).
+    pub prior_at_zero: f64,
+    /// Posterior density evaluated at `delta = 0` (renormalized for one-sided hypotheses).
+    /// Satisfies the Savage-Dickey ratio `prior_at_zero / posterior_at_zero == BF10`.
+    pub posterior_at_zero: f64,
+    /// Evaluation grid over standardized effect size `delta`.
+    pub x: Vec<f64>,
+    /// Prior density values at `x`.
+    pub prior_density: Vec<f64>,
+    /// Posterior density values at `x`.
+    pub posterior_density: Vec<f64>,
+}
+
 /// Result of a Bayesian Wilcoxon / Mann-Whitney rank test.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WilcoxonResult {

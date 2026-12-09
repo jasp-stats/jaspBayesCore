@@ -137,6 +137,23 @@ fn ttest_result_to_py<'py>(py: Python<'py>, r: &TTestResult) -> PyResult<Bound<'
     Ok(d)
 }
 
+fn posterior_curve_to_py<'py>(
+    py: Python<'py>,
+    c: &PosteriorCurve,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("median", c.median)?;
+    d.set_item("ci_lower", c.ci_lower)?;
+    d.set_item("ci_upper", c.ci_upper)?;
+    d.set_item("ci_level", c.ci_level)?;
+    d.set_item("prior_at_zero", c.prior_at_zero)?;
+    d.set_item("posterior_at_zero", c.posterior_at_zero)?;
+    d.set_item("x", &c.x)?;
+    d.set_item("prior_density", &c.prior_density)?;
+    d.set_item("posterior_density", &c.posterior_density)?;
+    Ok(d)
+}
+
 fn corr_result_to_py<'py>(py: Python<'py>, r: &CorrelationResult) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("stat", r.stat)?;
@@ -266,6 +283,127 @@ fn py_informed_ttest_bf<'py>(
         .allow_threads(|| informed_ttest_bf_from_stat(t, n1, n2, prior, alt))
         .map_err(to_py_err)?;
     ttest_result_to_py(py, &res)
+}
+
+/// Exact posterior summary, Savage-Dickey densities at delta = 0, and prior/posterior
+/// density curves for the default JZS Cauchy(0, rscale) Bayesian t-test.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, rscale=0.7071067811865476, alternative="two-sided", ci_level=0.95, n_points=200))]
+fn py_ttest_posterior_summary<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    rscale: f64,
+    alternative: &str,
+    ci_level: f64,
+    n_points: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = EffectSizePrior::DefaultCauchy { rscale };
+    let res = py
+        .allow_threads(|| ttest_posterior_curve(t, n1, n2, prior, alt, ci_level, n_points))
+        .map_err(to_py_err)?;
+    posterior_curve_to_py(py, &res)
+}
+
+/// Exact posterior summary, Savage-Dickey densities at delta = 0, and prior/posterior
+/// density curves for an informed (Cauchy, Student-t, or Normal) Bayesian t-test.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, prior_type="cauchy", location=0.0, scale=0.7071067811865476, df=1.0, alternative="two-sided", ci_level=0.95, n_points=200))]
+#[allow(clippy::too_many_arguments)]
+fn py_informed_posterior_summary<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    prior_type: &str,
+    location: f64,
+    scale: f64,
+    df: f64,
+    alternative: &str,
+    ci_level: f64,
+    n_points: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = parse_effect_size_prior(prior_type, location, scale, df)?;
+    let res = py
+        .allow_threads(|| informed_posterior_curve(t, n1, n2, prior, alt, ci_level, n_points))
+        .map_err(to_py_err)?;
+    posterior_curve_to_py(py, &res)
+}
+
+/// Parallel Bayes factor robustness curve across Cauchy prior widths `r_values`.
+#[pyfunction]
+#[pyo3(signature = (t, n1, n2=None, r_values=None, alternative="two-sided"))]
+fn py_robustness_curve<'py>(
+    py: Python<'py>,
+    t: f64,
+    n1: usize,
+    n2: Option<usize>,
+    r_values: Option<Vec<f64>>,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let grid: Vec<f64> = match r_values {
+        Some(v) => {
+            if v.is_empty() {
+                return Err(PyValueError::new_err("r_values must not be empty"));
+            }
+            v
+        }
+        None => {
+            let n_grid = 50usize;
+            let mut vals = Vec::with_capacity(n_grid + 3);
+            for i in 0..n_grid {
+                vals.push(0.05 + (1.5 - 0.05) * (i as f64) / ((n_grid - 1) as f64));
+            }
+            vals.push(std::f64::consts::FRAC_1_SQRT_2);
+            vals.push(1.0);
+            vals.push(std::f64::consts::SQRT_2);
+            vals.sort_by(|a, b| a.total_cmp(b));
+            vals.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            vals
+        }
+    };
+    let rows = py
+        .allow_threads(|| robustness_curve(t, n1, n2, &grid, alt))
+        .map_err(to_py_err)?;
+    let rscales: Vec<f64> = rows.iter().map(|&(r, _)| r).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("rscales", rscales)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel sequential Bayes factor trajectory for a one-sample Bayesian t-test.
+#[pyfunction]
+#[pyo3(signature = (x, mu0=0.0, rscale=0.7071067811865476, alternative="two-sided"))]
+fn py_sequential_one_sample<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    mu0: f64,
+    rscale: f64,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = EffectSizePrior::DefaultCauchy { rscale };
+    let rows = py
+        .allow_threads(|| sequential_one_sample(&x, mu0, prior, alt))
+        .map_err(to_py_err)?;
+    let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("n", n_vals)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
 }
 
 /// Bayesian Equivalence T-Test for interval `[lower, upper]` on standardized effect size `delta`.
@@ -1158,6 +1296,10 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_ttest_bf_from_stat, m)?)?;
     m.add_function(wrap_pyfunction!(py_ttest_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_informed_ttest_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ttest_posterior_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(py_informed_posterior_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(py_robustness_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sequential_one_sample, m)?)?;
     m.add_function(wrap_pyfunction!(py_equivalence_ttest_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_wilcoxon_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_binomial_bf, m)?)?;

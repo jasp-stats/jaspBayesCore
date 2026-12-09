@@ -592,3 +592,81 @@ fn wilcoxon_and_mann_whitney_work() {
     );
     assert!(ws.r_hat < 1.1, "expected converged Rhat, got {}", ws.r_hat);
 }
+
+/// Savage-Dickey density ratio identity: `prior_at_zero / posterior_at_zero == BF10`
+/// across default Cauchy, informed Cauchy, Student-t, and Normal priors for both
+/// two-sided and one-sided alternatives, plus credible interval ordering and normalization.
+#[test]
+fn posterior_curve_savage_dickey_and_normalization() {
+    let priors = [
+        EffectSizePrior::DefaultCauchy {
+            rscale: FRAC_1_SQRT_2,
+        },
+        EffectSizePrior::InformedCauchy {
+            location: 0.5,
+            scale: 0.7,
+        },
+        EffectSizePrior::InformedT {
+            location: 0.3,
+            scale: 0.6,
+            df: 3.0,
+        },
+        EffectSizePrior::InformedNormal { mean: 0.2, sd: 0.8 },
+    ];
+    let alts = [Alternative::TwoSided, Alternative::Greater, Alternative::Less];
+
+    for prior in priors {
+        for alt in alts {
+            let bf = match prior {
+                EffectSizePrior::DefaultCauchy { rscale } => {
+                    ttest_bf_from_stat(2.1, 25, Some(28), rscale, alt).unwrap()
+                }
+                other => informed_ttest_bf_from_stat(2.1, 25, Some(28), other, alt).unwrap(),
+            };
+            let curve =
+                ttest_posterior_curve(2.1, 25, Some(28), prior, alt, 0.95, 200).unwrap();
+
+            assert_eq!(curve.x.len(), 200);
+            assert_eq!(curve.prior_density.len(), 200);
+            assert_eq!(curve.posterior_density.len(), 200);
+            assert!(
+                curve.ci_lower < curve.median && curve.median < curve.ci_upper,
+                "invalid CI ordering for {prior:?} / {alt:?}: {} < {} < {}",
+                curve.ci_lower,
+                curve.median,
+                curve.ci_upper
+            );
+
+            match alt {
+                Alternative::Greater => {
+                    assert!(curve.ci_lower >= 0.0);
+                    assert!(curve.x[0] >= 0.0);
+                }
+                Alternative::Less => {
+                    assert!(curve.ci_upper <= 0.0);
+                    assert!(*curve.x.last().unwrap() <= 0.0);
+                }
+                Alternative::TwoSided => {}
+            }
+
+            let sd_bf10 = curve.prior_at_zero / curve.posterior_at_zero;
+            let rel_err = (sd_bf10 - bf.bf10).abs() / bf.bf10.max(1e-12);
+            assert!(
+                rel_err < 1e-6,
+                "Savage-Dickey mismatch for {prior:?} / {alt:?}: prior(0)/post(0) = {sd_bf10}, BF10 = {} (rel_err = {rel_err})",
+                bf.bf10
+            );
+
+            // Trapezoidal integral of posterior density over plotting window should be close to 1
+            let mut area = 0.0;
+            for i in 0..(curve.x.len() - 1) {
+                let dx = curve.x[i + 1] - curve.x[i];
+                area += 0.5 * (curve.posterior_density[i] + curve.posterior_density[i + 1]) * dx;
+            }
+            assert!(
+                (area - 1.0).abs() < 1e-2,
+                "posterior density integral {area} not close to 1 for {prior:?} / {alt:?}"
+            );
+        }
+    }
+}

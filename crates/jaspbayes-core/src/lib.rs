@@ -67,10 +67,10 @@ pub use regression::{
     BasLogisticConfig, BasLogisticPrior, BasLogisticResult, BasModelPrior, BasModelRow,
 };
 pub use ttest::equivalence::{equivalence_ttest_bf_from_stat, EquivalenceTTestResult};
-pub use ttest::informed::{informed_posterior_summary, informed_ttest_bf_from_stat};
+pub use ttest::informed::{informed_posterior_curve, informed_posterior_summary, informed_ttest_bf_from_stat};
 pub use ttest::jzs::{
     independent_ttest_bf, one_sample_ttest_bf, paired_ttest_bf, robustness_curve,
-    sequential_one_sample, ttest_bf_from_stat, ttest_posterior_summary,
+    sequential_one_sample, ttest_bf_from_stat, ttest_posterior_curve, ttest_posterior_summary,
 };
 pub use ttest::wilcoxon::{mann_whitney_bf, wilcoxon_signed_rank_bf};
-pub use ttest::{Alternative, EffectSizePrior, PosteriorSummary, TTestResult, WilcoxonResult};
+pub use ttest::{Alternative, EffectSizePrior, PosteriorCurve, PosteriorSummary, TTestResult, WilcoxonResult};

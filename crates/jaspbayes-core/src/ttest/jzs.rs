@@ -8,8 +8,8 @@ use rayon::prelude::*;
 use crate::error::{BfError, Result};
 use crate::math::quad::quad_log_inf;
 use crate::math::special::{log_dinv_chisq_1_log_g, sample_mean_sd};
-use crate::ttest::informed::{informed_posterior_summary, informed_ttest_bf_from_stat};
-use crate::ttest::{Alternative, EffectSizePrior, PosteriorSummary, TTestResult};
+use crate::ttest::informed::{informed_posterior_curve, informed_posterior_summary, informed_ttest_bf_from_stat};
+use crate::ttest::{Alternative, EffectSizePrior, PosteriorCurve, PosteriorSummary, TTestResult};
 
 /// Compute the default JZS Bayes factor from sufficient statistics `(t, n1, n2_opt)`.
 ///
@@ -204,6 +204,27 @@ pub fn ttest_posterior_summary(
         p => p,
     };
     informed_posterior_summary(t, n1, n2_opt, eff_prior, alternative, ci_level)
+}
+
+/// Full prior & posterior density curve, Savage-Dickey densities at `delta = 0`,
+/// and exact posterior median / equal-tailed credible interval for `delta`.
+pub fn ttest_posterior_curve(
+    t: f64,
+    n1: usize,
+    n2_opt: Option<usize>,
+    prior: EffectSizePrior,
+    alternative: Alternative,
+    ci_level: f64,
+    n_points: usize,
+) -> Result<PosteriorCurve> {
+    let eff_prior = match prior {
+        EffectSizePrior::DefaultCauchy { rscale } => EffectSizePrior::InformedCauchy {
+            location: 0.0,
+            scale: rscale,
+        },
+        p => p,
+    };
+    informed_posterior_curve(t, n1, n2_opt, eff_prior, alternative, ci_level, n_points)
 }
 
 /// Compute a Bayes factor robustness curve across a grid of Cauchy prior widths `r_values` in parallel.
