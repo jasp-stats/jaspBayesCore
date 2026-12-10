@@ -1,6 +1,6 @@
 //! Marginal likelihood integration engine for `lmBF`:
 //! - 0D (null): exact `0.0`
-//! - 1D: peak-stabilized adaptive Gauss-Kronrod quadrature over precomputed eigenvalues
+//! - 1D: peak-stabilized adaptive Gauss-Kronrod quadrature (works for both 1D eigendecomp and 1D Schur)
 //! - Multi-D: damped Newton mode-finder -> Laplace approximation -> Parallel RQMC
 //!   (Cranley-Patterson shifted Halton) Student-t Importance Sampling!
 
@@ -103,7 +103,7 @@ pub fn integrate_submodel(eval: &SubModelEvaluator, cfg: &LmBfConfig) -> Result<
                     z[j] = norm_ppf(u_qmc[j], 0.0, 1.0);
                 }
 
-                // Exact inverse-CDF of Chi-Square(df = 5) via Wilson-Hilferty / statrs Gamma
+                // Exact inverse-CDF of Chi-Square(df = 5) via statrs Gamma
                 let w_chi2 = chi2_ppf(u_qmc[m], df_prop);
                 let radial = (df_prop / w_chi2).sqrt();
 
@@ -211,7 +211,7 @@ fn find_mode_and_covariance(
         let mut cand = vec![0.0; m];
         while alpha > 1e-5 {
             for i in 0..m {
-                cand[i] = (u[i] + alpha * dir[i]).clamp(-20.0, 20.0);
+                cand[i] = (u[i] + alpha * dir[i]).clamp(-30.0, 30.0);
             }
             let f_cand = eval.log_target(&cand);
             if f_cand.is_finite() && f_cand > f_cur {
@@ -227,11 +227,11 @@ fn find_mode_and_covariance(
         }
     }
 
-    // Final curvature at mode
+    // Final curvature at mode (upper clamp 1e12 handles up to N = 10^12 without flattening Laplace)
     let (_grad, hess) = eval.grad_and_hessian(&u);
     let neg_h = -&hess;
     let eig = neg_h.symmetric_eigen();
-    let clamped_eigs: DVector<f64> = eig.eigenvalues.map(|ev| ev.clamp(1e-2, 1e6));
+    let clamped_eigs: DVector<f64> = eig.eigenvalues.map(|ev| ev.clamp(1e-2, 1e12));
     let inv_eigs: DVector<f64> = clamped_eigs.map(|ev| 1.0 / ev);
     let cov = &eig.eigenvectors * DMatrix::from_diagonal(&inv_eigs) * eig.eigenvectors.transpose();
 

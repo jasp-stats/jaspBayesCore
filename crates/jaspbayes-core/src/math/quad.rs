@@ -270,8 +270,8 @@ pub fn quad_inf<F: Fn(f64) -> f64>(
 
 /// Integrate `exp(log_f(x))` over `(-inf, +inf)` in log-space with peak stabilization.
 ///
-/// Finds a shift `m = log_f(center)` (or scans a coarse grid around `center` with step `scale`),
-/// integrates `exp(log_f(x) - m)`, and returns `(log_integral, rel_error)`.
+/// Locates and refines the peak `best_x`, estimates its local width `s_eff`,
+/// integrates `exp(log_f(best_x + s_eff * z) - best_lf)`, and returns `(log_integral, rel_error)`.
 pub fn quad_log_inf<F: Fn(f64) -> f64>(
     log_f: F,
     center: f64,
@@ -280,7 +280,7 @@ pub fn quad_log_inf<F: Fn(f64) -> f64>(
     max_subdivisions: usize,
 ) -> (f64, f64) {
     let s = scale.max(1e-6);
-    // Find approximate peak to prevent overflow/underflow
+    // 1. Coarse scan to locate the region of the peak
     let mut best_x = center;
     let mut best_lf = log_f(center);
     for k in -20..=20 {
@@ -295,10 +295,71 @@ pub fn quad_log_inf<F: Fn(f64) -> f64>(
         return (f64::NEG_INFINITY, 0.0);
     }
 
-    // Integrate scaled function centered at best_x with dimensionless coordinate z = (x - best_x) / s
+    // 2. Golden-section polish on [best_x - 0.5*s, best_x + 0.5*s] so sharply peaked
+    //    integrands (e.g. N = 10M with peak width ~ 1e-4) never overflow `exp(lf - best_lf)`.
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut lo = best_x - 0.5 * s;
+    let mut hi = best_x + 0.5 * s;
+    let mut c = hi - INV_PHI * (hi - lo);
+    let mut d = lo + INV_PHI * (hi - lo);
+    let mut fc = log_f(c);
+    let mut fd = log_f(d);
+    if fc.is_finite() && fc > best_lf {
+        best_lf = fc;
+        best_x = c;
+    }
+    if fd.is_finite() && fd > best_lf {
+        best_lf = fd;
+        best_x = d;
+    }
+    for _ in 0..45 {
+        if (hi - lo) < 1e-9 {
+            break;
+        }
+        let c_better = fc.is_finite() && (!fd.is_finite() || fc > fd);
+        if c_better {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - INV_PHI * (hi - lo);
+            fc = log_f(c);
+            if fc.is_finite() && fc > best_lf {
+                best_lf = fc;
+                best_x = c;
+            }
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + INV_PHI * (hi - lo);
+            fd = log_f(d);
+            if fd.is_finite() && fd > best_lf {
+                best_lf = fd;
+                best_x = d;
+            }
+        }
+    }
+
+    // 3. Estimate local peak width `s_eff ~ 1 / sqrt(-f''(best_x))` so the dimensionless
+    //    coordinate `z = (x - best_x) / s_eff` always has O(1) width (even at N = 10M).
+    let mut s_eff = s;
+    let h_curv = if best_lf.abs() > 1e5 { 1e-3 } else { 1e-4 };
+    let fp = log_f(best_x + h_curv);
+    let fm = log_f(best_x - h_curv);
+    if fp.is_finite() && fm.is_finite() {
+        let neg_d2 = -(fp - 2.0 * best_lf + fm) / (h_curv * h_curv);
+        if neg_d2.is_finite() && neg_d2 > 0.0 {
+            let est_width = 1.0 / neg_d2.sqrt();
+            if est_width.is_finite() && est_width > 0.0 {
+                s_eff = est_width.clamp(1e-6, s);
+            }
+        }
+    }
+
+    // 4. Integrate scaled function centered at best_x with dimensionless coordinate z = (x - best_x) / s_eff
     let res = quad_inf(
         |z| {
-            let lf = log_f(best_x + s * z) - best_lf;
+            let lf = log_f(best_x + s_eff * z) - best_lf;
             if lf < -740.0 || !lf.is_finite() {
                 0.0
             } else {
@@ -314,7 +375,7 @@ pub fn quad_log_inf<F: Fn(f64) -> f64>(
     if res.value <= 0.0 || !res.value.is_finite() {
         (f64::NEG_INFINITY, f64::NAN)
     } else {
-        let log_val = best_lf + s.ln() + res.value.ln();
+        let log_val = best_lf + s_eff.ln() + res.value.ln();
         let rel_err = res.abs_error / res.value;
         (log_val, rel_err)
     }

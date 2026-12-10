@@ -9,9 +9,10 @@
 //! - **Bayesian Equivalence t-tests** (`jaspEquivalenceTTests`): region-null interval tests
 //!   for default Cauchy and informed priors (`BF(in vs all)`, `BF(out vs all)`, `BF(in vs out)`).
 //! - **Bayesian ANOVA / ANCOVA / RM-ANOVA** (`jaspAnova` / `BayesFactor::anovaBF` / `lmBF`):
-//!   shared sufficient statistics, `O(p)` 1-block eigendecomposition, `O(S*k^3 + p_f^3)` exact
-//!   Schur-complement elimination for random effects, parallel Laplace-RQMC importance sampling,
-//!   parallel conjugate-conditional Gibbs posterior sampling, `BF_incl`, and Westfall post-hoc tests.
+//!   streaming O(1)-memory sufficient statistics, `O(p)` 1-block eigendecomposition,
+//!   pattern-collapsed exact Schur-complement elimination for random effects, parallel
+//!   Laplace-RQMC importance sampling, parallel conjugate-conditional Gibbs posterior sampling,
+//!   `BF_incl`, and Westfall post-hoc tests.
 //! - **Bayesian Frequencies** (`jaspFrequencies` / `BayesFactor::contingencyTableBF` / `abtest`):
 //!   exact Binomial, exact Multinomial, all 4 Gunel & Dickey Contingency Table sampling plans
 //!   (+ 2x2 Log Odds Ratio & Cramér's V), and deterministic exact Bayesian A/B test.
@@ -42,6 +43,7 @@ pub use correlation::{
     pearson_robustness_curve, pearson_sequential, spearman_bf, spearman_rho, CorrelationResult,
     SpearmanResult,
 };
+pub use design::sufficient::{StreamingMaximalDesign, WideRmData};
 pub use design::{Column, DataTable, FactorKind, RScaleConfig, Term};
 pub use error::{BfError, Result};
 pub use frequencies::{
@@ -49,7 +51,7 @@ pub use frequencies::{
     BinomialResult, ContingencyResult, ContingencySampling, MultinomialCategorySummary,
     MultinomialResult, OddsRatioSummary,
 };
-pub use lm::anova::{anova_bf, lm_bf, post_hoc_comparisons};
+pub use lm::anova::{anova_bf, anova_bf_wide, eval_models_wide, lm_bf, post_hoc_comparisons};
 pub use lm::gibbs::sample_posterior;
 pub use lm::{
     AnovaConfig, AnovaResult, EffectsRow, IntegrationMethod, LmBfConfig, LmBfResult,
@@ -67,10 +69,14 @@ pub use regression::{
     BasLogisticConfig, BasLogisticPrior, BasLogisticResult, BasModelPrior, BasModelRow,
 };
 pub use ttest::equivalence::{equivalence_ttest_bf_from_stat, EquivalenceTTestResult};
-pub use ttest::informed::{informed_posterior_curve, informed_posterior_summary, informed_ttest_bf_from_stat};
+pub use ttest::informed::{
+    informed_posterior_curve, informed_posterior_summary, informed_ttest_bf_from_stat,
+};
 pub use ttest::jzs::{
     independent_ttest_bf, one_sample_ttest_bf, paired_ttest_bf, robustness_curve,
     sequential_one_sample, ttest_bf_from_stat, ttest_posterior_curve, ttest_posterior_summary,
 };
 pub use ttest::wilcoxon::{mann_whitney_bf, wilcoxon_signed_rank_bf};
-pub use ttest::{Alternative, EffectSizePrior, PosteriorCurve, PosteriorSummary, TTestResult, WilcoxonResult};
+pub use ttest::{
+    Alternative, EffectSizePrior, PosteriorCurve, PosteriorSummary, TTestResult, WilcoxonResult,
+};

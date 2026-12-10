@@ -7,6 +7,7 @@ use jaspbayes_core::design::sufficient::MaximalDesign;
 use jaspbayes_core::lm::integrand::SubModelEvaluator;
 use jaspbayes_core::*;
 use pyo3::exceptions::PyValueError;
+use pyo3::buffer::{Element, PyBuffer};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -123,6 +124,108 @@ fn build_data_table(
         dt.add_continuous(name, vals).map_err(to_py_err)?;
     }
     Ok(dt)
+}
+
+/// Zero-copy pinned Python buffer (`ndarray`, Polars `to_numpy()`, `memoryview`) with fallback to owned `Vec`.
+enum PySlice<T: Element> {
+    Buf {
+        _buf: PyBuffer<T>,
+        ptr: *const T,
+        len: usize,
+    },
+    Owned(Vec<T>),
+}
+
+// Safety: `PyBuffer<T>` pins the underlying Python buffer via `bf_getbuffer` until dropped
+// (which happens only after `py.allow_threads` returns on the GIL-holding thread).
+unsafe impl<T: Element + Sync> Sync for PySlice<T> {}
+unsafe impl<T: Element + Send> Send for PySlice<T> {}
+
+impl<T: Element> PySlice<T> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Buf { ptr, len, .. } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // Safety: `ptr` is valid for `len` contiguous `T`s for the lifetime of `_buf`.
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn extract_f64_slice<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PySlice<f64>> {
+    if let Ok(buf) = PyBuffer::<f64>::get(obj) {
+        if buf.dimensions() == 1 && buf.is_c_contiguous() {
+            let ptr = buf.buf_ptr() as *const f64;
+            let len = buf.item_count();
+            return Ok(PySlice::Buf {
+                _buf: buf,
+                ptr,
+                len,
+            });
+        }
+    }
+    let v: Vec<f64> = obj.extract()?;
+    Ok(PySlice::Owned(v))
+}
+
+fn extract_u32_slice<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PySlice<u32>> {
+    if let Ok(buf) = PyBuffer::<u32>::get(obj) {
+        if buf.dimensions() == 1 && buf.is_c_contiguous() {
+            let ptr = buf.buf_ptr() as *const u32;
+            let len = buf.item_count();
+            return Ok(PySlice::Buf {
+                _buf: buf,
+                ptr,
+                len,
+            });
+        }
+    }
+    let v: Vec<u32> = obj.extract()?;
+    Ok(PySlice::Owned(v))
+}
+
+fn anova_result_to_py<'py>(py: Python<'py>, res: &AnovaResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    let mut py_models = Vec::with_capacity(res.models.len());
+    for m in &res.models {
+        let md = PyDict::new(py);
+        md.set_item("label", &m.label)?;
+        md.set_item("prior_prob", m.prior_prob)?;
+        md.set_item("post_prob", m.post_prob)?;
+        md.set_item("bf_m", m.bf_m)?;
+        md.set_item("log_bf10", m.log_bf10)?;
+        md.set_item("bf10", m.bf10)?;
+        md.set_item("rel_error", m.rel_error)?;
+        py_models.push(md);
+    }
+    out.set_item("models", py_models)?;
+
+    let map_effects = |effs: &[EffectsRow]| -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut v = Vec::with_capacity(effs.len());
+        for e in effs {
+            let ed = PyDict::new(py);
+            ed.set_item("effect", &e.effect)?;
+            ed.set_item("p_incl", e.p_incl)?;
+            ed.set_item("p_excl", e.p_excl)?;
+            ed.set_item("p_incl_data", e.p_incl_data)?;
+            ed.set_item("p_excl_data", e.p_excl_data)?;
+            ed.set_item("bf_incl", e.bf_incl)?;
+            v.push(ed);
+        }
+        Ok(v)
+    };
+    out.set_item("effects_all_models", map_effects(&res.effects_all_models)?)?;
+    out.set_item(
+        "effects_matched_models",
+        map_effects(&res.effects_matched_models)?,
+    )?;
+    Ok(out)
 }
 
 fn ttest_result_to_py<'py>(py: Python<'py>, r: &TTestResult) -> PyResult<Bound<'py, PyDict>> {
@@ -1291,6 +1394,220 @@ fn py_post_hoc_comparisons<'py>(
     Ok(out)
 }
 
+/// Zero-copy wide Bayesian Repeated Measures ANOVA (O(1) RAM & compute in `N` subjects!).
+#[pyfunction]
+#[pyo3(signature = (
+    cells,
+    rm_factors,
+    between_factors,
+    covariates,
+    subject_col,
+    terms,
+    nuisance_flags,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    model_prior="uniform",
+    prior_alpha=1.0,
+    prior_beta=1.0,
+    prior_p=0.5,
+    enforce_marginality=true,
+    method="auto",
+    iterations=10000,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_anova_bf_wide<'py>(
+    py: Python<'py>,
+    cells: Vec<Bound<'py, PyAny>>,
+    rm_factors: Vec<(String, usize)>,
+    between_factors: Vec<(String, usize, Bound<'py, PyAny>)>,
+    covariates: Vec<(String, Bound<'py, PyAny>)>,
+    subject_col: &str,
+    terms: Vec<Vec<String>>,
+    nuisance_flags: Vec<bool>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    model_prior: &str,
+    prior_alpha: f64,
+    prior_beta: f64,
+    prior_p: f64,
+    enforce_marginality: bool,
+    method: &str,
+    iterations: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let int_method = parse_method(method)?;
+    let mp = parse_model_prior(model_prior, prior_alpha, prior_beta, prior_p)?;
+
+    let cell_bufs: Vec<PySlice<f64>> = cells
+        .iter()
+        .map(extract_f64_slice)
+        .collect::<PyResult<_>>()?;
+    if cell_bufs.is_empty() {
+        return Err(PyValueError::new_err("At least 2 RM cells are required"));
+    }
+    let n_subjects = cell_bufs[0].as_slice().len();
+
+    let bs_bufs: Vec<(String, usize, PySlice<u32>)> = between_factors
+        .into_iter()
+        .map(|(name, nl, obj)| Ok((name, nl, extract_u32_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let cov_bufs: Vec<(String, PySlice<f64>)> = covariates
+        .into_iter()
+        .map(|(name, obj)| Ok((name, extract_f64_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let cfg = AnovaConfig {
+        model_prior: mp,
+        enforce_marginality,
+        lm_config: LmBfConfig {
+            method: int_method,
+            iterations,
+            seed,
+        },
+    };
+    let subj_name = subject_col.to_string();
+
+    let res = py
+        .allow_threads(|| {
+            let wide = WideRmData {
+                n_subjects,
+                subject_col: subj_name,
+                cells: cell_bufs.iter().map(|b| b.as_slice()).collect(),
+                rm_factors,
+                between_factors: bs_bufs
+                    .iter()
+                    .map(|(n, nl, b)| (n.clone(), *nl, b.as_slice()))
+                    .collect(),
+                covariates: cov_bufs
+                    .iter()
+                    .map(|(n, b)| (n.clone(), b.as_slice()))
+                    .collect(),
+            };
+            anova_bf_wide(&wide, &term_objs, &nuisance_flags, &rscales, &cfg)
+        })
+        .map_err(to_py_err)?;
+
+    // `cell_bufs`, `bs_bufs`, `cov_bufs` drop here while GIL is held.
+    anova_result_to_py(py, &res)
+}
+
+/// Evaluate a custom list of submodels from ONE single-pass streaming scan of wide RM columns
+/// (used for 2-way/3-way RM-ANOVA with per-model random slopes).
+#[pyfunction]
+#[pyo3(signature = (
+    cells,
+    rm_factors,
+    between_factors,
+    covariates,
+    subject_col,
+    all_terms,
+    model_term_indices,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    method="auto",
+    iterations=10000,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_eval_models_wide<'py>(
+    py: Python<'py>,
+    cells: Vec<Bound<'py, PyAny>>,
+    rm_factors: Vec<(String, usize)>,
+    between_factors: Vec<(String, usize, Bound<'py, PyAny>)>,
+    covariates: Vec<(String, Bound<'py, PyAny>)>,
+    subject_col: &str,
+    all_terms: Vec<Vec<String>>,
+    model_term_indices: Vec<Vec<usize>>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    method: &str,
+    iterations: usize,
+    seed: u64,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let int_method = parse_method(method)?;
+
+    let cell_bufs: Vec<PySlice<f64>> = cells
+        .iter()
+        .map(extract_f64_slice)
+        .collect::<PyResult<_>>()?;
+    if cell_bufs.is_empty() {
+        return Err(PyValueError::new_err("At least 2 RM cells are required"));
+    }
+    let n_subjects = cell_bufs[0].as_slice().len();
+
+    let bs_bufs: Vec<(String, usize, PySlice<u32>)> = between_factors
+        .into_iter()
+        .map(|(name, nl, obj)| Ok((name, nl, extract_u32_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let cov_bufs: Vec<(String, PySlice<f64>)> = covariates
+        .into_iter()
+        .map(|(name, obj)| Ok((name, extract_f64_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let term_objs: Vec<Term> = all_terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let cfg = LmBfConfig {
+        method: int_method,
+        iterations,
+        seed,
+    };
+    let subj_name = subject_col.to_string();
+
+    let results = py
+        .allow_threads(|| {
+            let wide = WideRmData {
+                n_subjects,
+                subject_col: subj_name,
+                cells: cell_bufs.iter().map(|b| b.as_slice()).collect(),
+                rm_factors,
+                between_factors: bs_bufs
+                    .iter()
+                    .map(|(n, nl, b)| (n.clone(), *nl, b.as_slice()))
+                    .collect(),
+                covariates: cov_bufs
+                    .iter()
+                    .map(|(n, b)| (n.clone(), b.as_slice()))
+                    .collect(),
+            };
+            eval_models_wide(&wide, &term_objs, &model_term_indices, &rscales, &cfg)
+        })
+        .map_err(to_py_err)?;
+
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+        let d = PyDict::new(py);
+        d.set_item("log_bf10", res.log_bf10)?;
+        d.set_item("bf10", res.log_bf10.exp())?;
+        d.set_item("rel_error", res.rel_error)?;
+        d.set_item("backend", res.backend)?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_ttest_bf_from_stat, m)?)?;
@@ -1315,6 +1632,8 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_bas_glm_logistic, m)?)?;
     m.add_function(wrap_pyfunction!(py_lm_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_anova_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_anova_bf_wide, m)?)?;
+    m.add_function(wrap_pyfunction!(py_eval_models_wide, m)?)?;
     m.add_function(wrap_pyfunction!(py_sample_posterior, m)?)?;
     m.add_function(wrap_pyfunction!(py_eval_log_integrand, m)?)?;
     m.add_function(wrap_pyfunction!(py_post_hoc_comparisons, m)?)?;

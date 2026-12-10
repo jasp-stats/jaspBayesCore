@@ -254,6 +254,11 @@ impl CompiledMixedModel {
                     levels: levels.clone(),
                     contrast: orthonormal_sum_to_zero(levels.len()),
                 },
+                Column::RandomIndex { .. } => {
+                    return Err(BfError::Design(format!(
+                        "Fixed predictor '{name}' cannot be a RandomIndex column"
+                    )));
+                }
                 Column::Continuous(vals) => {
                     let mean = vals.iter().sum::<f64>() / (n_obs as f64);
                     let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>()
@@ -795,6 +800,7 @@ fn is_random_slope_estimable(
                     return false;
                 }
             }
+            Some(Column::RandomIndex { .. }) => return false,
             Some(Column::Factor { levels, codes, .. }) => {
                 let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_groups];
                 for (&g, &c) in group_codes.iter().zip(codes) {

@@ -24,6 +24,9 @@ pub enum Column {
         codes: Vec<usize>,
         kind: FactorKind,
     },
+    /// Compact integer-coded random grouping factor (`0..n_groups`) without storing
+    /// `n_groups` heap-allocated label strings (crucial when `n_groups` is in the millions).
+    RandomIndex { n_groups: usize, codes: Vec<u32> },
     /// Continuous numeric covariate.
     Continuous(Vec<f64>),
 }
@@ -93,6 +96,73 @@ impl DataTable {
                 kind,
             },
         );
+        Ok(())
+    }
+
+    /// Add a categorical factor directly from pre-encoded level indices `0..levels.len()`.
+    pub fn add_factor_codes(
+        &mut self,
+        name: impl Into<String>,
+        levels: Vec<String>,
+        codes: Vec<usize>,
+        kind: FactorKind,
+    ) -> Result<()> {
+        if codes.len() != self.y.len() {
+            return Err(BfError::InvalidInput(format!(
+                "Factor length {} does not match response length {}",
+                codes.len(),
+                self.y.len()
+            )));
+        }
+        if levels.len() < 2 {
+            return Err(BfError::Design(format!(
+                "Factor must have at least 2 distinct levels (got {})",
+                levels.len()
+            )));
+        }
+        let n_lvls = levels.len();
+        if codes.iter().any(|&c| c >= n_lvls) {
+            return Err(BfError::InvalidInput(format!(
+                "Factor code out of range 0..{n_lvls}"
+            )));
+        }
+        self.columns.insert(
+            name.into(),
+            Column::Factor {
+                levels,
+                codes,
+                kind,
+            },
+        );
+        Ok(())
+    }
+
+    /// Add a compact integer-coded random grouping factor (`0..n_groups`) with zero string allocation.
+    pub fn add_random_index(
+        &mut self,
+        name: impl Into<String>,
+        n_groups: usize,
+        codes: Vec<u32>,
+    ) -> Result<()> {
+        if codes.len() != self.y.len() {
+            return Err(BfError::InvalidInput(format!(
+                "Random factor length {} does not match response length {}",
+                codes.len(),
+                self.y.len()
+            )));
+        }
+        if n_groups < 2 {
+            return Err(BfError::Design(format!(
+                "Random grouping factor must have at least 2 groups (got {n_groups})"
+            )));
+        }
+        if codes.iter().any(|&c| (c as usize) >= n_groups) {
+            return Err(BfError::InvalidInput(format!(
+                "Random group code out of range 0..{n_groups}"
+            )));
+        }
+        self.columns
+            .insert(name.into(), Column::RandomIndex { n_groups, codes });
         Ok(())
     }
 

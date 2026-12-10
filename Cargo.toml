@@ -22,7 +22,7 @@ rand_distr = "0.4"
 statrs = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
 nuts-rs = "0.19"
 
 [profile.release]

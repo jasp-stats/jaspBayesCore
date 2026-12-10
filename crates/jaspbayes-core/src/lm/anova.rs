@@ -2,7 +2,7 @@
 //!
 //! Computes:
 //! - Parallel `lmBF` across the entire marginality-respecting model space (sharing a single
-//!   precomputed `MaximalDesign` sufficient-statistics matrix)
+//!   precomputed `StreamingMaximalDesign` or dense `MaximalDesign` sufficient-statistics matrix)
 //! - Prior model probabilities (`Uniform`, `BetaBinomial`, `Bernoulli`)
 //! - Model comparison table (`P(M)`, `P(M|data)`, `BF_M`, `BF10`, `error %`)
 //! - Analysis of Effects (`BF_incl` across all models AND across matched models)
@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use statrs::function::gamma::ln_gamma;
 
 use crate::design::model_space::{enumerate_models, CandidateModel};
-use crate::design::sufficient::MaximalDesign;
+use crate::design::sufficient::{MaximalDesign, StreamingMaximalDesign, WideRmData};
 use crate::design::{Column, DataTable, RScaleConfig, Term};
 use crate::error::{BfError, Result};
 use crate::lm::integrand::SubModelEvaluator;
@@ -32,8 +32,13 @@ pub fn lm_bf(
     rscales: &RScaleConfig,
     cfg: &LmBfConfig,
 ) -> Result<LmBfResult> {
-    let design = MaximalDesign::build(data, terms, rscales)?;
     let all_idx: Vec<usize> = (0..terms.len()).collect();
+    if let Some(streaming) = StreamingMaximalDesign::try_build_from_table(data, terms, rscales)? {
+        let sub = streaming.slice_submodel(&all_idx);
+        let eval = SubModelEvaluator::new(sub);
+        return integrate_submodel(&eval, cfg);
+    }
+    let design = MaximalDesign::build(data, terms, rscales)?;
     let sub = design.slice_submodel(&all_idx);
     let eval = SubModelEvaluator::new(sub);
     integrate_submodel(&eval, cfg)
@@ -53,10 +58,7 @@ pub fn anova_bf(
         ));
     }
 
-    // 1. Precompute maximal sufficient statistics ONCE!
-    let design = MaximalDesign::build(data, terms, rscales)?;
-
-    // 2. Enumerate candidate models (null model at index 0)
+    // 1. Enumerate candidate models (null model at index 0)
     let candidates = enumerate_models(terms, nuisance_flags, cfg.enforce_marginality);
     if candidates.is_empty() {
         return Err(BfError::Design(
@@ -64,21 +66,118 @@ pub fn anova_bf(
         ));
     }
 
-    // 3. Evaluate ALL candidate models in parallel with Rayon!
-    let raw_results: Result<Vec<LmBfResult>> = candidates
+    // 2. Precompute maximal sufficient statistics ONCE (streaming O(1) path whenever possible!)
+    let raw_results: Vec<LmBfResult> = if let Some(streaming) =
+        StreamingMaximalDesign::try_build_from_table(data, terms, rscales)?
+    {
+        candidates
+            .par_iter()
+            .enumerate()
+            .map(|(m_idx, cand)| {
+                let sub = streaming.slice_submodel(&cand.term_indices);
+                let eval = SubModelEvaluator::new(sub);
+                let mut m_cfg = cfg.lm_config.clone();
+                m_cfg.seed = m_cfg.seed.wrapping_add((m_idx as u64) * 7919);
+                integrate_submodel(&eval, &m_cfg)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let design = MaximalDesign::build(data, terms, rscales)?;
+        candidates
+            .par_iter()
+            .enumerate()
+            .map(|(m_idx, cand)| {
+                let sub = design.slice_submodel(&cand.term_indices);
+                let eval = SubModelEvaluator::new(sub);
+                let mut m_cfg = cfg.lm_config.clone();
+                m_cfg.seed = m_cfg.seed.wrapping_add((m_idx as u64) * 7919);
+                integrate_submodel(&eval, &m_cfg)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    assemble_anova_result(terms, nuisance_flags, &candidates, &raw_results, cfg)
+}
+
+/// Run a complete Bayesian Repeated Measures ANOVA directly from wide zero-copy slices!
+pub fn anova_bf_wide(
+    wide: &WideRmData<'_>,
+    terms: &[Term],
+    nuisance_flags: &[bool],
+    rscales: &RScaleConfig,
+    cfg: &AnovaConfig,
+) -> Result<AnovaResult> {
+    if terms.len() != nuisance_flags.len() {
+        return Err(BfError::InvalidInput(
+            "terms and nuisance_flags must have the same length".into(),
+        ));
+    }
+
+    let candidates = enumerate_models(terms, nuisance_flags, cfg.enforce_marginality);
+    if candidates.is_empty() {
+        return Err(BfError::Design(
+            "No valid candidate models generated".into(),
+        ));
+    }
+
+    let streaming = StreamingMaximalDesign::build_from_wide(wide, terms, rscales)?;
+    let raw_results: Vec<LmBfResult> = candidates
         .par_iter()
         .enumerate()
         .map(|(m_idx, cand)| {
-            let sub = design.slice_submodel(&cand.term_indices);
+            let sub = streaming.slice_submodel(&cand.term_indices);
             let eval = SubModelEvaluator::new(sub);
             let mut m_cfg = cfg.lm_config.clone();
             m_cfg.seed = m_cfg.seed.wrapping_add((m_idx as u64) * 7919);
             integrate_submodel(&eval, &m_cfg)
         })
-        .collect();
-    let raw_results = raw_results?;
+        .collect::<Result<Vec<_>>>()?;
 
-    // 4. Adjust BFs relative to the null model (index 0, which includes nuisance terms)
+    assemble_anova_result(terms, nuisance_flags, &candidates, &raw_results, cfg)
+}
+
+/// Evaluate an explicit batch of custom submodels (e.g., 2-way/3-way RM-ANOVA with per-model
+/// random slopes) from a SINGLE streaming pass over wide repeated-measures slices!
+pub fn eval_models_wide(
+    wide: &WideRmData<'_>,
+    all_terms: &[Term],
+    model_term_indices: &[Vec<usize>],
+    rscales: &RScaleConfig,
+    cfg: &LmBfConfig,
+) -> Result<Vec<LmBfResult>> {
+    for (m_idx, indices) in model_term_indices.iter().enumerate() {
+        for &ti in indices {
+            if ti >= all_terms.len() {
+                return Err(BfError::InvalidInput(format!(
+                    "Model {m_idx} term index {ti} out of range 0..{}",
+                    all_terms.len()
+                )));
+            }
+        }
+    }
+
+    let streaming = StreamingMaximalDesign::build_from_wide(wide, all_terms, rscales)?;
+    model_term_indices
+        .par_iter()
+        .enumerate()
+        .map(|(m_idx, indices)| {
+            let sub = streaming.slice_submodel(indices);
+            let eval = SubModelEvaluator::new(sub);
+            let mut m_cfg = cfg.clone();
+            m_cfg.seed = m_cfg.seed.wrapping_add(m_idx as u64);
+            integrate_submodel(&eval, &m_cfg)
+        })
+        .collect()
+}
+
+fn assemble_anova_result(
+    terms: &[Term],
+    nuisance_flags: &[bool],
+    candidates: &[CandidateModel],
+    raw_results: &[LmBfResult],
+    cfg: &AnovaConfig,
+) -> Result<AnovaResult> {
+    // Adjust BFs relative to the null model (index 0, which includes nuisance terms)
     let null_log_bf = raw_results[0].log_bf10;
     let null_err = if raw_results[0].rel_error.is_finite() {
         raw_results[0].rel_error
@@ -104,9 +203,9 @@ pub fn anova_bf(
         })
         .collect();
 
-    // 5. Prior & posterior model probabilities (computed in log-space to avoid cancellation!)
+    // Prior & posterior model probabilities (computed in log-space to avoid cancellation!)
     let log_prior_probs =
-        compute_log_prior_model_probs(&candidates, nuisance_flags, cfg.model_prior);
+        compute_log_prior_model_probs(candidates, nuisance_flags, cfg.model_prior);
     let prior_probs: Vec<f64> = log_prior_probs.iter().map(|&lp| lp.exp()).collect();
     let log_unnorm_post: Vec<f64> = log_prior_probs
         .iter()
@@ -159,14 +258,14 @@ pub fn anova_bf(
     let effects_all_models = compute_effects_all_models(
         terms,
         nuisance_flags,
-        &candidates,
+        candidates,
         &log_prior_probs,
         &log_post_probs,
     );
     let effects_matched_models = compute_effects_matched_models(
         terms,
         nuisance_flags,
-        &candidates,
+        candidates,
         &log_prior_probs,
         &log_post_probs,
     );
@@ -410,9 +509,9 @@ pub fn post_hoc_comparisons(
 
     let (levels, codes) = match col {
         Column::Factor { levels, codes, .. } => (levels, codes),
-        Column::Continuous(_) => {
+        Column::RandomIndex { .. } | Column::Continuous(_) => {
             return Err(BfError::Design(format!(
-                "Post-hoc comparisons require a categorical factor, got continuous '{factor_name}'"
+                "Post-hoc comparisons require a named categorical factor, got '{factor_name}'"
             )));
         }
     };

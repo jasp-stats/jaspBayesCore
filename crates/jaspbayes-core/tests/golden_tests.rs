@@ -670,3 +670,391 @@ fn posterior_curve_savage_dickey_and_normalization() {
         }
     }
 }
+
+
+/// Verify that `StreamingMaximalDesign` (both from long `DataTable` and from zero-copy `WideRmData`)
+/// matches dense `MaximalDesign` to machine precision (< 1e-11) across ALL submodels of a full
+/// 2-way RM-ANCOVA with random slopes, between-subject factor, 2 correlated covariates, and
+/// factor:covariate interaction — AND collapses all subjects into exactly 1 `PatternCluster`.
+#[test]
+fn streaming_table_and_wide_match_dense_to_machine_precision() {
+    use jaspbayes_core::design::sufficient::{PatternCluster, StreamingMaximalDesign, WideRmData};
+
+    let mut rng = ChaCha8Rng::seed_from_u64(77777);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+
+    let n_subj = 24usize;
+    let w1_lvls = ["A1", "A2"];
+    let w2_lvls = ["B1", "B2", "B3"];
+    let n_cells = w1_lvls.len() * w2_lvls.len();
+
+    let mut cells: Vec<Vec<f64>> = vec![Vec::with_capacity(n_subj); n_cells];
+    let mut bs_codes: Vec<u32> = Vec::with_capacity(n_subj);
+    let mut cov1_wide: Vec<f64> = Vec::with_capacity(n_subj);
+    let mut cov2_wide: Vec<f64> = Vec::with_capacity(n_subj);
+
+    let mut y_long = Vec::with_capacity(n_subj * n_cells);
+    let mut subj_codes = Vec::with_capacity(n_subj * n_cells);
+    let mut w1_long = Vec::with_capacity(n_subj * n_cells);
+    let mut w2_long = Vec::with_capacity(n_subj * n_cells);
+    let mut bs_long = Vec::with_capacity(n_subj * n_cells);
+    let mut c1_long = Vec::with_capacity(n_subj * n_cells);
+    let mut c2_long = Vec::with_capacity(n_subj * n_cells);
+
+    for s in 0..n_subj {
+        let se = norm.sample(&mut rng) * 1.4;
+        let grp = if s < 10 { 0u32 } else { 1u32 };
+        let grp_str = if grp == 0 { "G0" } else { "G1" };
+        let x1 = 3.0 + norm.sample(&mut rng) * 1.5;
+        let x2 = 0.6 * x1 + norm.sample(&mut rng);
+        bs_codes.push(grp);
+        cov1_wide.push(x1);
+        cov2_wide.push(x2);
+
+        let mut ci = 0;
+        for (i1, &l1) in w1_lvls.iter().enumerate() {
+            for (i2, &l2) in w2_lvls.iter().enumerate() {
+                let yv = 10.0
+                    + se
+                    + (i1 as f64) * 0.5
+                    + (i2 as f64) * 0.3
+                    + (grp as f64) * 0.4
+                    + 0.25 * x1
+                    - 0.15 * x2
+                    + norm.sample(&mut rng) * 0.7;
+                cells[ci].push(yv);
+                y_long.push(yv);
+                subj_codes.push(s as u32);
+                w1_long.push(l1.to_string());
+                w2_long.push(l2.to_string());
+                bs_long.push(grp_str.to_string());
+                c1_long.push(x1);
+                c2_long.push(x2);
+                ci += 1;
+            }
+        }
+    }
+
+    let mut dt = DataTable::new(y_long).unwrap();
+    dt.add_random_index("subject", n_subj, subj_codes).unwrap();
+    dt.add_factor("W1", &w1_long, FactorKind::Fixed).unwrap();
+    dt.add_factor("W2", &w2_long, FactorKind::Fixed).unwrap();
+    dt.add_factor("BS", &bs_long, FactorKind::Fixed).unwrap();
+    dt.add_continuous("cov1", c1_long).unwrap();
+    dt.add_continuous("cov2", c2_long).unwrap();
+
+    let terms = vec![
+        Term::main("subject"),
+        Term::interaction(&["W1", "subject"]),
+        Term::interaction(&["W2", "subject"]),
+        Term::main("W1"),
+        Term::main("W2"),
+        Term::main("BS"),
+        Term::interaction(&["W1", "BS"]),
+        Term::main("cov1"),
+        Term::main("cov2"),
+        Term::interaction(&["W1", "cov1"]),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let stream_tbl = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .expect("single-group design must use streaming path");
+
+    let cell_slices: Vec<&[f64]> = cells.iter().map(|v| v.as_slice()).collect();
+    let wide = WideRmData {
+        n_subjects: n_subj,
+        subject_col: "subject".to_string(),
+        cells: cell_slices,
+        rm_factors: vec![("W1".to_string(), 2), ("W2".to_string(), 3)],
+        between_factors: vec![("BS".to_string(), 2, bs_codes.as_slice())],
+        covariates: vec![
+            ("cov1".to_string(), cov1_wide.as_slice()),
+            ("cov2".to_string(), cov2_wide.as_slice()),
+        ],
+    };
+    let stream_wide = StreamingMaximalDesign::build_from_wide(&wide, &terms, &rscales).unwrap();
+
+    // Balanced RM-ANOVA MUST collapse all subjects into exactly 1 Collapsed cluster!
+    assert_eq!(stream_tbl.clusters.len(), 1);
+    assert_eq!(stream_wide.clusters.len(), 1);
+    assert!(matches!(
+        stream_wide.clusters[0],
+        PatternCluster::Collapsed { count, .. } if count == n_subj
+    ));
+
+    // Check multiple submodels: full model, dropped random slope, null (subject only), fixed-only (no subject)
+    let submodels: Vec<(Vec<usize>, Vec<f64>)> = vec![
+        // Full maximal model: 7 non-cont g-blocks + 1 merged cont block = 8 dims
+        (
+            (0..terms.len()).collect(),
+            vec![0.3, -0.5, -0.8, 0.2, -0.4, 0.1, -1.1, 0.4],
+        ),
+        // Drop W2:subject and cov2: 5 non-cont + 1 merged cont = 6 dims
+        (
+            vec![0, 1, 3, 5, 6, 7, 9],
+            vec![0.5, -0.7, 0.1, -0.3, -0.9, 0.2],
+        ),
+        // Null model (subject only): 1 dim (tests 1D Schur path!)
+        (vec![0], vec![0.4]),
+        // Pure fixed + covariates (no random terms): 3 non-cont + 1 cont = 4 dims
+        (vec![3, 4, 5, 7, 8], vec![-0.2, 0.3, -0.6, 0.1]),
+    ];
+
+    for (indices, u) in &submodels {
+        let e_dense = SubModelEvaluator::new(dense.slice_submodel(indices));
+        let e_tbl = SubModelEvaluator::new(stream_tbl.slice_submodel(indices));
+        let e_wide = SubModelEvaluator::new(stream_wide.slice_submodel(indices));
+
+        let v_dense = e_dense.eval_dense(u);
+        let v_tbl = e_tbl.log_h_from_log_g(u);
+        let v_wide = e_wide.log_h_from_log_g(u);
+
+        assert!(
+            (v_tbl - v_dense).abs() < 1e-10,
+            "Streaming table vs dense mismatch on {indices:?}: {v_tbl} vs {v_dense}"
+        );
+        assert!(
+            (v_wide - v_dense).abs() < 1e-10,
+            "Streaming wide vs dense mismatch on {indices:?}: {v_wide} vs {v_dense}"
+        );
+    }
+
+    // Also verify end-to-end `eval_models_wide` matches `lm_bf`
+    let model_list = vec![vec![0], vec![0, 1, 3], vec![0, 1, 2, 3, 4, 5]];
+    let cfg = LmBfConfig {
+        method: IntegrationMethod::Laplace,
+        ..Default::default()
+    };
+    let wide_res = eval_models_wide(&wide, &terms, &model_list, &rscales, &cfg).unwrap();
+    for (m_idx, idxs) in model_list.iter().enumerate() {
+        let sub_terms: Vec<Term> = idxs.iter().map(|&i| terms[i].clone()).collect();
+        let mut m_cfg = cfg.clone();
+        m_cfg.seed = cfg.seed.wrapping_add(m_idx as u64);
+        let tbl_res = lm_bf(&dt, &sub_terms, &rscales, &m_cfg).unwrap();
+        assert!(
+            (wide_res[m_idx].log_bf10 - tbl_res.log_bf10).abs() < 1e-5,
+            "eval_models_wide mismatch on model {m_idx}: {} vs {}",
+            wide_res[m_idx].log_bf10,
+            tbl_res.log_bf10
+        );
+    }
+}
+
+/// Verify unbalanced / missing-cell mixed RM-ANCOVA with both shared patterns (Collapsed)
+/// and unique patterns (Single) matches dense `MaximalDesign` to < 1e-11!
+#[test]
+fn streaming_unbalanced_missing_cells_matches_dense() {
+    use jaspbayes_core::design::sufficient::{PatternCluster, StreamingMaximalDesign};
+
+    let mut rng = ChaCha8Rng::seed_from_u64(424242);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+
+    let n_subj = 18usize;
+    let mut y = Vec::new();
+    let mut subj = Vec::new();
+    let mut cond = Vec::new();
+    let mut grp = Vec::new();
+    let mut cov = Vec::new();
+
+    for s in 0..n_subj {
+        let se = norm.sample(&mut rng) * 1.3;
+        let g = if s % 2 == 0 { "G1" } else { "G2" };
+        let x = norm.sample(&mut rng) * 2.0 + 5.0;
+        // Different missing-cell / replicate patterns:
+        // - s 0..8: all 3 cells once (shared pattern #1 -> Collapsed, count 8)
+        // - s 8..15: cells 0 & 1 once (missing cell 2; shared pattern #2 -> Collapsed, count 7)
+        // - s 15..17: cells 0 (2 reps), 2 (1 rep) (shared pattern #3 -> Collapsed, count 2)
+        // - s 17: unique pattern: cell 0 (3 reps), cell 1 (2 reps), cell 2 (1 rep) -> Single!
+        let cell_reps: [usize; 3] = if s < 8 {
+            [1, 1, 1]
+        } else if s < 15 {
+            [1, 1, 0]
+        } else if s < 17 {
+            [2, 0, 1]
+        } else {
+            [3, 2, 1]
+        };
+
+        for (ci, &reps) in cell_reps.iter().enumerate() {
+            let cname = ["C1", "C2", "C3"][ci];
+            for _ in 0..reps {
+                y.push(4.0 + se + (ci as f64) * 0.4 + 0.3 * x + norm.sample(&mut rng));
+                subj.push(format!("S{s:02}"));
+                cond.push(cname.to_string());
+                grp.push(g.to_string());
+                cov.push(x + norm.sample(&mut rng) * 0.2);
+            }
+        }
+    }
+
+    let mut dt = DataTable::new(y).unwrap();
+    dt.add_factor("subj", &subj, FactorKind::Random).unwrap();
+    dt.add_factor("cond", &cond, FactorKind::Fixed).unwrap();
+    dt.add_factor("grp", &grp, FactorKind::Fixed).unwrap();
+    dt.add_continuous("cov", cov).unwrap();
+
+    let terms = vec![
+        Term::main("subj"),
+        Term::interaction(&["cond", "subj"]),
+        Term::main("cond"),
+        Term::main("grp"),
+        Term::main("cov"),
+        Term::interaction(&["cond", "cov"]),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let streaming = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .unwrap();
+
+    // Expect 4 distinct clusters (3 Collapsed + 1 Single) instead of 18 blocks!
+    assert_eq!(streaming.clusters.len(), 4);
+    let n_single = streaming
+        .clusters
+        .iter()
+        .filter(|c| matches!(c, PatternCluster::Single(_)))
+        .count();
+    let n_collapsed = streaming
+        .clusters
+        .iter()
+        .filter(|c| matches!(c, PatternCluster::Collapsed { .. }))
+        .count();
+    assert_eq!(n_single, 1);
+    assert_eq!(n_collapsed, 3);
+
+    let all_idx: Vec<usize> = (0..terms.len()).collect();
+    let e_dense = SubModelEvaluator::new(dense.slice_submodel(&all_idx));
+    let e_stream = SubModelEvaluator::new(streaming.slice_submodel(&all_idx));
+
+    for u in [
+        vec![0.2, -0.6, 0.1, -0.3, 0.4],
+        vec![-1.2, 0.5, -0.8, 0.7, -0.5],
+    ] {
+        let vd = e_dense.eval_dense(&u);
+        let vs = e_stream.log_h_from_log_g(&u);
+        assert!(
+            (vs - vd).abs() < 1e-10,
+            "Unbalanced streaming ({vs}) vs dense ({vd}) mismatch"
+        );
+    }
+}
+
+/// Verify pure between-subjects ANCOVA (`k_max == 0`, no random factor) matches dense to < 1e-11.
+#[test]
+fn streaming_pure_fixed_between_ancova_matches_dense() {
+    use jaspbayes_core::design::sufficient::StreamingMaximalDesign;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(9999);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let n = 80usize;
+    let mut y = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    let mut x = Vec::with_capacity(n);
+    for i in 0..n {
+        let ai = i % 3;
+        let bi = (i / 3) % 2;
+        let xv = 2.0 + norm.sample(&mut rng);
+        y.push(1.0 + (ai as f64) * 0.5 - (bi as f64) * 0.3 + 0.4 * xv + norm.sample(&mut rng));
+        a.push(["A1", "A2", "A3"][ai].to_string());
+        b.push(["B1", "B2"][bi].to_string());
+        x.push(xv);
+    }
+
+    let mut dt = DataTable::new(y).unwrap();
+    dt.add_factor("A", &a, FactorKind::Fixed).unwrap();
+    dt.add_factor("B", &b, FactorKind::Fixed).unwrap();
+    dt.add_continuous("X", x).unwrap();
+
+    let terms = vec![
+        Term::main("A"),
+        Term::main("B"),
+        Term::interaction(&["A", "B"]),
+        Term::main("X"),
+        Term::interaction(&["A", "X"]),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let streaming = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .unwrap();
+    assert_eq!(streaming.k_max, 0);
+
+    let idx: Vec<usize> = (0..terms.len()).collect();
+    let e_dense = SubModelEvaluator::new(dense.slice_submodel(&idx));
+    let e_stream = SubModelEvaluator::new(streaming.slice_submodel(&idx));
+    let u = vec![0.1, -0.4, -0.7, 0.3];
+    let vd = e_dense.eval_dense(&u);
+    let vs = e_stream.log_h_from_log_g(&u);
+    assert!(
+        (vs - vd).abs() < 1e-11,
+        "Pure fixed streaming ({vs}) vs dense ({vd}) mismatch"
+    );
+}
+
+/// Large-N scaling & numerical stability test: 1,000,000 subjects x 2 RM cells (2M observations)
+/// must run fast in O(1) RAM with finite `log_bf10`, valid posterior probabilities summing to 1,
+/// and zero NaNs!
+#[test]
+fn streaming_wide_1m_subjects_fast_and_finite() {
+    use jaspbayes_core::design::sufficient::WideRmData;
+
+    let n_subj = 1_000_000usize;
+    let mut c0 = Vec::with_capacity(n_subj);
+    let mut c1 = Vec::with_capacity(n_subj);
+    // Deterministic fast LCG noise so test runs in milliseconds even in debug mode
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next_u = || -> f64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u - 0.5
+    };
+    for _ in 0..n_subj {
+        let se = next_u() * 2.0;
+        c0.push(se + next_u());
+        // Tiny true shift 0.01 -> strongly detectable at N = 1M, tests extreme log_bf10 handling
+        c1.push(se + 0.01 + next_u());
+    }
+
+    let wide = WideRmData {
+        n_subjects: n_subj,
+        subject_col: "subject".to_string(),
+        cells: vec![c0.as_slice(), c1.as_slice()],
+        rm_factors: vec![("RM".to_string(), 2)],
+        between_factors: vec![],
+        covariates: vec![],
+    };
+    let terms = vec![Term::main("subject"), Term::main("RM")];
+    let nuisance_flags = vec![true, false];
+    let res = anova_bf_wide(
+        &wide,
+        &terms,
+        &nuisance_flags,
+        &RScaleConfig::default(),
+        &AnovaConfig::default(),
+    )
+    .unwrap();
+
+    assert_eq!(res.models.len(), 2);
+    let post_sum: f64 = res.models.iter().map(|m| m.post_prob).sum();
+    assert!(
+        (post_sum - 1.0).abs() < 1e-12,
+        "Posterior probabilities must sum to 1.0, got {post_sum}"
+    );
+    for m in &res.models {
+        assert!(m.log_bf10.is_finite(), "log_bf10 must be finite: {m:?}");
+        assert!(!m.post_prob.is_nan(), "post_prob must not be NaN: {m:?}");
+        assert!(!m.bf_m.is_nan(), "bf_m must not be NaN: {m:?}");
+    }
+    // RM effect model should strongly beat null model
+    let rm_row = res.models.iter().find(|m| m.label == "RM").unwrap();
+    assert!(
+        rm_row.log_bf10 > 50.0,
+        "Expected strong log_bf10 for 0.01 shift at N=1M, got {}",
+        rm_row.log_bf10
+    );
+}

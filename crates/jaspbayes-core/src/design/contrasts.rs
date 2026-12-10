@@ -145,6 +145,19 @@ pub fn build_term_block(
                     }
                 }
             }
+            Column::RandomIndex { n_groups, codes } => {
+                let a = *n_groups;
+                let codes_usize: Vec<usize> = codes.iter().map(|&c| c as usize).collect();
+                has_random = true;
+                random_vars.push((comp.clone(), a, codes_usize.clone()));
+                let mut m = DMatrix::zeros(n, a);
+                for (row, &code) in codes_usize.iter().enumerate() {
+                    m[(row, code)] = 1.0;
+                }
+                let names: Vec<String> = (0..a).map(|i| format!("{comp}-g{i}")).collect();
+                unreduce_parts.push((names, DMatrix::identity(a, a)));
+                mats.push(m);
+            }
             Column::Continuous(vals) => {
                 has_continuous = true;
                 // Center continuous covariates first (matching `BayesFactor:::centerContinuousColumns`).

@@ -2,16 +2,20 @@
 //! `log h(g)` and full log-target `log h(exp(u)) + log p(u)` in `u = log(g)` space.
 //!
 //! Automatically selects the fastest exact mathematical path:
-//! 1. **1D Eigendecomposition** (`m == 1`): pre-eigendecomposes `X'X` once, reducing every
-//!    `log h(g)` call from `O(p^3)` to `O(p)`.
-//! 2. **Block-Diagonal Schur Complement** (random effects like RM-ANOVA `subject` + random slopes):
-//!    eliminates `n_groups` independent `k x k` random blocks + 1 tiny `(p_f + 1) x (p_f + 1)`
-//!    fixed block, cutting `O((S*k)^3)` down to `O(S*k^3 + p_f^3)` with **exact** double precision!
+//! 1. **1D Eigendecomposition** (`m == 1`, no Schur plan): pre-eigendecomposes `X'X` once,
+//!    reducing every `log h(g)` call from `O(p^3)` to `O(p)`.
+//! 2. **Pattern-Collapsed Block-Diagonal Schur Complement** (random effects like RM-ANOVA
+//!    `subject` + random slopes): collapses all groups sharing the same within-group design
+//!    `X_{R,s}^T X_{R,s}` into O(1) sufficient tensors, reducing `O((S*k)^3)` down to
+//!    `O(M*k^3 + p_f^3)` (where `M = 1` for balanced RM-ANOVA of ANY `N`!) with **exact**
+//!    double precision.
 //! 3. **Dense Cholesky**: general multi-factor / crossed-random models.
 
 use nalgebra::{DMatrix, DVector};
 
-use crate::design::sufficient::{SchurRandomPlan, SubModelSufficient};
+use crate::design::sufficient::{
+    sym_pair_index, PatternCluster, SchurRandomPlan, SubModelSufficient,
+};
 use crate::math::special::log_dinv_chisq_1_log_g;
 
 /// Precomputed eigendecomposition for the 1D `O(p)` fast path.
@@ -30,7 +34,13 @@ pub struct SubModelEvaluator {
 
 impl SubModelEvaluator {
     pub fn new(suff: SubModelSufficient) -> Self {
-        let eigen_1d = if suff.g_block_sizes.len() == 1 && suff.p > 0 {
+        // IMPORTANT: if `suff.schur` is present (e.g., 1-block RM-ANOVA null model `y ~ subject`
+        // with `N = 10M` subjects), NEVER attempt a dense `p x p` eigendecomposition!
+        let eigen_1d = if suff.schur.is_none()
+            && suff.g_block_sizes.len() == 1
+            && suff.p > 0
+            && suff.xtx_centered.nrows() == suff.p
+        {
             let eig = suff.xtx_centered.clone().symmetric_eigen();
             let z = eig.eigenvectors.transpose() * &suff.xty_centered;
             let eigenvalues: Vec<f64> = eig.eigenvalues.iter().map(|&lam| lam.max(0.0)).collect();
@@ -120,7 +130,8 @@ impl SubModelEvaluator {
         -0.5 * log_det_term - 0.5 * ((self.suff.n - 1) as f64) * one_minus_r2.ln()
     }
 
-    /// Exact `O(S * k^3 + p_f^3)` evaluation via Schur complement on block-diagonal random effects.
+    /// Exact `O(M * k^3 + p_f^3)` evaluation via pattern-collapsed Schur complement on
+    /// block-diagonal random effects (`M = 1` for balanced RM-ANOVA of ANY `N`!).
     pub fn eval_schur(&self, schur: &SchurRandomPlan, u: &[f64]) -> f64 {
         if u.iter().any(|&ui| !(-700.0..=700.0).contains(&ui)) {
             return f64::NEG_INFINITY;
@@ -154,54 +165,122 @@ impl SubModelEvaluator {
             .map(|&g_idx| inv_g[g_idx])
             .collect();
 
-        if k == 1 {
-            // Ultra-fast scalar path for random-intercept models (`subject` alone)!
-            let pen = group_inv_g[0];
-            for gb in &schur.group_blocks {
-                let b = gb.xtx_s[(0, 0)] + pen;
-                if b <= 0.0 || !b.is_finite() {
-                    return f64::NEG_INFINITY;
+        for cluster in &schur.clusters {
+            match cluster {
+                PatternCluster::Single(gb) => {
+                    if k == 1 {
+                        let b = gb.xtx_s[(0, 0)] + group_inv_g[0];
+                        if b <= 0.0 || !b.is_finite() {
+                            return f64::NEG_INFINITY;
+                        }
+                        let inv_b = 1.0 / b;
+                        log_det_br += b.ln();
+                        let rs = gb.r_s[0];
+                        quad_r += rs * rs * inv_b;
+                        for i in 0..p_k {
+                            let ui = gb.u_s[(0, i)];
+                            d_k[i] -= ui * rs * inv_b;
+                            let ui_inv_b = ui * inv_b;
+                            for j in i..p_k {
+                                let dec = ui_inv_b * gb.u_s[(0, j)];
+                                s_k[(i, j)] -= dec;
+                                if j != i {
+                                    s_k[(j, i)] -= dec;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut b_s = gb.xtx_s.clone();
+                        for c in 0..k {
+                            b_s[(c, c)] += group_inv_g[c];
+                        }
+                        let Some(chol_b) = b_s.cholesky() else {
+                            return f64::NEG_INFINITY;
+                        };
+                        let l_mat = chol_b.l();
+                        for c in 0..k {
+                            log_det_br += 2.0 * l_mat[(c, c)].ln();
+                        }
+                        let w_s = chol_b.solve(&gb.r_s);
+                        quad_r += gb.r_s.dot(&w_s);
+                        d_k -= gb.u_s.transpose() * &w_s;
+
+                        let z_s = chol_b.solve(&gb.u_s);
+                        s_k -= gb.u_s.transpose() * &z_s;
+                    }
                 }
-                let inv_b = 1.0 / b;
-                log_det_br += b.ln();
-                let rs = gb.r_s[0];
-                quad_r += rs * rs * inv_b;
-                for i in 0..p_k {
-                    let ui = gb.u_s[(0, i)];
-                    d_k[i] -= ui * rs * inv_b;
-                    let ui_inv_b = ui * inv_b;
-                    for j in i..p_k {
-                        let dec = ui_inv_b * gb.u_s[(0, j)];
-                        s_k[(i, j)] -= dec;
-                        if j != i {
-                            s_k[(j, i)] -= dec;
+                PatternCluster::Collapsed {
+                    xtx_0,
+                    count,
+                    k: ck,
+                    p_k: cpk,
+                    sym_rr,
+                    sym_ur,
+                    sym_uu,
+                } => {
+                    debug_assert_eq!(*ck, k);
+                    debug_assert_eq!(*cpk, p_k);
+                    if k == 1 {
+                        let b = xtx_0[(0, 0)] + group_inv_g[0];
+                        if b <= 0.0 || !b.is_finite() {
+                            return f64::NEG_INFINITY;
+                        }
+                        let inv_b = 1.0 / b;
+                        log_det_br += (*count as f64) * b.ln();
+                        quad_r += inv_b * sym_rr[0];
+                        for i in 0..p_k {
+                            d_k[i] -= inv_b * sym_ur[i];
+                            let row_off = i * p_k;
+                            for j in i..p_k {
+                                let dec = inv_b * sym_uu[row_off + j];
+                                s_k[(i, j)] -= dec;
+                                if j != i {
+                                    s_k[(j, i)] -= dec;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut b_0 = xtx_0.clone();
+                        for c in 0..k {
+                            b_0[(c, c)] += group_inv_g[c];
+                        }
+                        let Some(chol_b) = b_0.cholesky() else {
+                            return f64::NEG_INFINITY;
+                        };
+                        let l_mat = chol_b.l();
+                        let mut log_det_b0 = 0.0;
+                        for c in 0..k {
+                            log_det_b0 += 2.0 * l_mat[(c, c)].ln();
+                        }
+                        log_det_br += (*count as f64) * log_det_b0;
+
+                        let m_mat = chol_b.inverse();
+                        let pk2 = p_k * p_k;
+                        for a in 0..k {
+                            for b in a..k {
+                                let m_ab = m_mat[(a, b)];
+                                if m_ab == 0.0 {
+                                    continue;
+                                }
+                                let ab = sym_pair_index(a, b, k);
+                                quad_r += m_ab * sym_rr[ab];
+                                let ur_off = ab * p_k;
+                                let uu_off = ab * pk2;
+                                for i in 0..p_k {
+                                    d_k[i] -= m_ab * sym_ur[ur_off + i];
+                                    let row_off = uu_off + i * p_k;
+                                    for j in i..p_k {
+                                        let dec = m_ab * sym_uu[row_off + j];
+                                        s_k[(i, j)] -= dec;
+                                        if j != i {
+                                            s_k[(j, i)] -= dec;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        } else {
-            // General k x k block-diagonal Cholesky (e.g. random intercept + random slopes)
-            for gb in &schur.group_blocks {
-                let mut b_s = gb.xtx_s.clone();
-                for c in 0..k {
-                    b_s[(c, c)] += group_inv_g[c];
-                }
-                let Some(chol_b) = b_s.cholesky() else {
-                    return f64::NEG_INFINITY;
-                };
-                // log det(B_s) = 2 * sum ln(L_ii)
-                let l_mat = chol_b.l();
-                for c in 0..k {
-                    log_det_br += 2.0 * l_mat[(c, c)].ln();
-                }
-
-                // Solve B_s * w = r_s and B_s * Z = U_s
-                let w_s = chol_b.solve(&gb.r_s);
-                quad_r += gb.r_s.dot(&w_s);
-                d_k -= gb.u_s.transpose() * &w_s;
-
-                let z_s = chol_b.solve(&gb.u_s);
-                s_k -= gb.u_s.transpose() * &z_s;
             }
         }
 
@@ -270,8 +349,10 @@ impl SubModelEvaluator {
     /// Central-difference gradient and Hessian of `log_target(u)` at `u`.
     pub fn grad_and_hessian(&self, u: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
         let m = self.dim();
-        let h = 1e-4;
         let f0 = self.log_target(u);
+        // Scale step slightly when |f0| is huge (e.g., N = 10M) to avoid floating-point cancellation
+        // in second differences `(fp - 2*f0 + fm) / h^2`.
+        let h = if f0.abs() > 1e5 { 1e-3 } else { 1e-4 };
         let mut grad = DVector::zeros(m);
         let mut hess = DMatrix::zeros(m, m);
         let mut pt = u.to_vec();
