@@ -3,12 +3,14 @@
 //! streaming single-pass O(1)-memory accumulation, and exact block-diagonal
 //! Schur-complement acceleration with pattern-cluster collapsing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 
-use crate::design::contrasts::{build_term_block, orthonormal_sum_to_zero, TermBlock, TermKind};
+use crate::design::contrasts::{
+    build_term_block, kronecker_product, orthonormal_sum_to_zero, TermBlock, TermKind,
+};
 use crate::design::{Column, DataTable, FactorKind, RScaleConfig, Term};
 use crate::error::{BfError, Result};
 
@@ -727,6 +729,9 @@ pub struct WideRmData<'a> {
     pub between_factors: Vec<(String, usize, &'a [u32])>,
     /// `(name, values)` for each continuous covariate (`values.len() == n_subjects`).
     pub covariates: Vec<(String, &'a [f64])>,
+    /// Optional human-readable level names for each RM or between-subject factor, matching
+    /// code indices `0..n_levels` (if omitted for a factor, defaults to `"0"`, `"1"`, ...).
+    pub factor_levels: BTreeMap<String, Vec<String>>,
 }
 
 /// Metadata for a single term inside `StreamingMaximalDesign`.
@@ -741,6 +746,10 @@ pub struct StreamingTermMeta {
     pub width: usize,
     /// Total parameter count (`width` for Fixed/Continuous, `n_groups * width` for Random).
     pub total_params: usize,
+    /// Full (unreduced) level names for Fixed/Continuous terms (empty for Random terms).
+    pub level_names: Vec<String>,
+    /// Optional `n_levels x width` un-reduction matrix mapping reduced `beta` -> full level effects.
+    pub unreduce_matrix: Option<DMatrix<f64>>,
 }
 
 /// Internal per-row evaluator component for a term.
@@ -909,6 +918,7 @@ impl StreamingMaximalDesign {
         let mut fixed_var_names: Vec<String> = Vec::new();
         let mut fixed_var_idx: HashMap<String, usize> = HashMap::new();
         let mut fixed_levels: Vec<usize> = Vec::new();
+        let mut fixed_level_names: Vec<Vec<String>> = Vec::new();
         let mut cov_var_names: Vec<String> = Vec::new();
         let mut cov_var_idx: HashMap<String, usize> = HashMap::new();
 
@@ -934,6 +944,7 @@ impl StreamingMaximalDesign {
                             fixed_var_idx.insert(comp.clone(), idx);
                             fixed_var_names.push(comp.clone());
                             fixed_levels.push(levels.len());
+                            fixed_level_names.push(levels.clone());
                         }
                     }
                     Column::Factor {
@@ -1016,6 +1027,7 @@ impl StreamingMaximalDesign {
             rscales,
             &fixed_var_idx,
             &fixed_levels,
+            &fixed_level_names,
             &cov_var_idx,
             &cov_means,
             shared_group_var.as_deref(),
@@ -1300,6 +1312,20 @@ impl StreamingMaximalDesign {
         let n_bs = wide.between_factors.len();
         let mut fixed_var_idx: HashMap<String, usize> = HashMap::new();
         let mut fixed_levels: Vec<usize> = Vec::with_capacity(n_rm + n_bs);
+        let mut fixed_level_names: Vec<Vec<String>> = Vec::with_capacity(n_rm + n_bs);
+        let resolve_level_names = |name: &str, nl: usize| -> Result<Vec<String>> {
+            if let Some(lvls) = wide.factor_levels.get(name) {
+                if lvls.len() != nl {
+                    return Err(BfError::InvalidInput(format!(
+                        "factor_levels['{name}'] length {} != expected {nl}",
+                        lvls.len()
+                    )));
+                }
+                Ok(lvls.clone())
+            } else {
+                Ok((0..nl).map(|i| i.to_string()).collect())
+            }
+        };
         for (idx, (name, nl)) in wide.rm_factors.iter().enumerate() {
             if *nl < 2 {
                 return Err(BfError::Design(format!(
@@ -1308,10 +1334,12 @@ impl StreamingMaximalDesign {
             }
             fixed_var_idx.insert(name.clone(), idx);
             fixed_levels.push(*nl);
+            fixed_level_names.push(resolve_level_names(name, *nl)?);
         }
         for (bi, (name, nl, _)) in wide.between_factors.iter().enumerate() {
             fixed_var_idx.insert(name.clone(), n_rm + bi);
             fixed_levels.push(*nl);
+            fixed_level_names.push(resolve_level_names(name, *nl)?);
         }
 
         // Precompute RM level code tuple for each cell `c in 0..n_cells` (first RM factor varies slowest)
@@ -1333,6 +1361,7 @@ impl StreamingMaximalDesign {
             rscales,
             &fixed_var_idx,
             &fixed_levels,
+            &fixed_level_names,
             &cov_var_idx,
             &cov_means,
             Some(wide.subject_col.as_str()),
@@ -1733,6 +1762,48 @@ impl StreamingMaximalDesign {
             }
         }
     }
+
+    /// Return the exact sample column means of `[X_F, Z_C]` (in `sub.term_indices` order,
+    /// with continuous whitening `R_c^{-T}` applied) for a pure fixed/continuous submodel.
+    pub fn fixed_column_means(&self, sub: &SubModelSufficient) -> DVector<f64> {
+        let inv_n = 1.0 / (self.n as f64);
+        let mut fixed_means = Vec::new();
+        let mut cont_means = Vec::new();
+        for &ti in &sub.term_indices {
+            let meta = &self.terms[ti];
+            match meta.kind {
+                TermKind::Fixed => {
+                    for c in meta.offset..(meta.offset + meta.width) {
+                        fixed_means.push(self.ktk[(c, self.p_f_max)] * inv_n);
+                    }
+                }
+                TermKind::Continuous => {
+                    for c in meta.offset..(meta.offset + meta.width) {
+                        cont_means.push(self.ktk[(c, self.p_f_max)] * inv_n);
+                    }
+                }
+                TermKind::Random => {}
+            }
+        }
+        let p_ff = fixed_means.len();
+        let p_cont = cont_means.len();
+        let mut out = DVector::zeros(p_ff + p_cont);
+        for i in 0..p_ff {
+            out[i] = fixed_means[i];
+        }
+        if p_cont > 0 {
+            let raw_c = DVector::from_vec(cont_means);
+            let w_c = if let Some(ref r_inv) = sub.cont_r_inv {
+                r_inv.transpose() * raw_c
+            } else {
+                raw_c
+            };
+            for j in 0..p_cont {
+                out[p_ff + j] = w_c[j];
+            }
+        }
+        out
+    }
 }
 
 /// Compile model terms into fixed/continuous and random per-row evaluators.
@@ -1742,6 +1813,7 @@ fn compile_terms(
     rscales: &RScaleConfig,
     fixed_var_idx: &HashMap<String, usize>,
     fixed_levels: &[usize],
+    fixed_level_names: &[Vec<String>],
     cov_var_idx: &HashMap<String, usize>,
     cov_means: &[f64],
     shared_group_var: Option<&str>,
@@ -1771,6 +1843,7 @@ fn compile_terms(
         let mut has_cont = false;
         let mut has_rand = false;
         let mut comps = Vec::with_capacity(term.components.len());
+        let mut unreduce_parts: Vec<(Vec<String>, DMatrix<f64>)> = Vec::new();
         let mut width = 1usize;
 
         for comp in &term.components {
@@ -1779,9 +1852,15 @@ fn compile_terms(
             } else if let Some(&vidx) = fixed_var_idx.get(comp) {
                 let q = contrasts[vidx].clone();
                 width *= q.ncols();
+                let names: Vec<String> = fixed_level_names[vidx]
+                    .iter()
+                    .map(|l| format!("{comp}-{l}"))
+                    .collect();
+                unreduce_parts.push((names, q.clone()));
                 comps.push(EvalComp::FixedFactor { var_idx: vidx, q });
             } else if let Some(&cidx) = cov_var_idx.get(comp) {
                 has_cont = true;
+                unreduce_parts.push((vec![comp.clone()], DMatrix::from_element(1, 1, 1.0)));
                 comps.push(EvalComp::Continuous {
                     cov_idx: cidx,
                     mean: cov_means[cidx],
@@ -1807,6 +1886,18 @@ fn compile_terms(
 
         match kind {
             TermKind::Fixed | TermKind::Continuous => {
+                let mut level_names = unreduce_parts[0].0.clone();
+                let mut unreduce = unreduce_parts[0].1.clone();
+                for (part_names, part_q) in &unreduce_parts[1..] {
+                    unreduce = kronecker_product(&unreduce, part_q);
+                    let mut next_names = Vec::with_capacity(level_names.len() * part_names.len());
+                    for n1 in &level_names {
+                        for n2 in part_names {
+                            next_names.push(format!("{n1}:{n2}"));
+                        }
+                    }
+                    level_names = next_names;
+                }
                 let offset = p_f_cursor;
                 p_f_cursor += width;
                 metas.push(StreamingTermMeta {
@@ -1816,6 +1907,8 @@ fn compile_terms(
                     offset,
                     width,
                     total_params: width,
+                    level_names,
+                    unreduce_matrix: Some(unreduce),
                 });
                 compiled_f.push(CompiledTerm {
                     offset,
@@ -1833,6 +1926,8 @@ fn compile_terms(
                     offset,
                     width,
                     total_params: n_groups * width,
+                    level_names: Vec::new(),
+                    unreduce_matrix: None,
                 });
                 compiled_r.push(CompiledTerm {
                     offset,

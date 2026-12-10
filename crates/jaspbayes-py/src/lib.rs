@@ -1261,12 +1261,32 @@ fn py_sample_posterior<'py>(
 
     let post = py
         .allow_threads(|| {
-            let design = MaximalDesign::build(&dt, &term_objs, &rscales)?;
             let idx: Vec<usize> = (0..term_objs.len()).collect();
+            // Pure fixed/continuous models (k_max == 0) have no subject-level params: use exact O(1) streaming sampler!
+            if let Some(stream) = StreamingMaximalDesign::try_build_from_table(&dt, &term_objs, &rscales)? {
+                if stream.k_max == 0 {
+                    return sample_posterior_streaming(
+                        &stream,
+                        &idx,
+                        iterations,
+                        n_chains,
+                        ci_level,
+                        seed,
+                    );
+                }
+            }
+            let design = MaximalDesign::build(&dt, &term_objs, &rscales)?;
             sample_posterior(&design, &idx, iterations, n_chains, ci_level, seed)
         })
         .map_err(to_py_err)?;
 
+    posterior_result_to_py(py, &post)
+}
+
+fn posterior_result_to_py<'py>(
+    py: Python<'py>,
+    post: &PosteriorResult,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     let mut sums = Vec::with_capacity(post.summaries.len());
     for s in &post.summaries {
@@ -1495,6 +1515,7 @@ fn py_anova_bf_wide<'py>(
                     .iter()
                     .map(|(n, b)| (n.clone(), b.as_slice()))
                     .collect(),
+                factor_levels: BTreeMap::new(),
             };
             anova_bf_wide(&wide, &term_objs, &nuisance_flags, &rscales, &cfg)
         })
@@ -1591,6 +1612,7 @@ fn py_eval_models_wide<'py>(
                     .iter()
                     .map(|(n, b)| (n.clone(), b.as_slice()))
                     .collect(),
+                factor_levels: BTreeMap::new(),
             };
             eval_models_wide(&wide, &term_objs, &model_term_indices, &rscales, &cfg)
         })
@@ -1604,6 +1626,191 @@ fn py_eval_models_wide<'py>(
         d.set_item("rel_error", res.rel_error)?;
         d.set_item("backend", res.backend)?;
         out.push(d);
+    }
+    Ok(out)
+}
+
+/// Zero-copy wide RM-ANOVA single-model exact collapsed posterior sampler (O(1) in `N` subjects!).
+#[pyfunction]
+#[pyo3(signature = (
+    cells,
+    rm_factors,
+    between_factors,
+    covariates,
+    subject_col,
+    terms,
+    factor_levels=None,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    iterations=4000,
+    n_chains=4,
+    ci_level=0.95,
+    seed=42
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_sample_posterior_wide<'py>(
+    py: Python<'py>,
+    cells: Vec<Bound<'py, PyAny>>,
+    rm_factors: Vec<(String, usize)>,
+    between_factors: Vec<(String, usize, Bound<'py, PyAny>)>,
+    covariates: Vec<(String, Bound<'py, PyAny>)>,
+    subject_col: &str,
+    terms: Vec<Vec<String>>,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    iterations: usize,
+    n_chains: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cell_bufs: Vec<PySlice<f64>> = cells
+        .iter()
+        .map(extract_f64_slice)
+        .collect::<PyResult<_>>()?;
+    if cell_bufs.is_empty() {
+        return Err(PyValueError::new_err("At least 2 RM cells are required"));
+    }
+    let n_subjects = cell_bufs[0].as_slice().len();
+
+    let bs_bufs: Vec<(String, usize, PySlice<u32>)> = between_factors
+        .into_iter()
+        .map(|(name, nl, obj)| Ok((name, nl, extract_u32_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let cov_bufs: Vec<(String, PySlice<f64>)> = covariates
+        .into_iter()
+        .map(|(name, obj)| Ok((name, extract_f64_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let subj_name = subject_col.to_string();
+    let fl_map = factor_levels.unwrap_or_default();
+
+    let post = py
+        .allow_threads(|| {
+            let wide = WideRmData {
+                n_subjects,
+                subject_col: subj_name,
+                cells: cell_bufs.iter().map(|b| b.as_slice()).collect(),
+                rm_factors,
+                between_factors: bs_bufs
+                    .iter()
+                    .map(|(n, nl, b)| (n.clone(), *nl, b.as_slice()))
+                    .collect(),
+                covariates: cov_bufs
+                    .iter()
+                    .map(|(n, b)| (n.clone(), b.as_slice()))
+                    .collect(),
+                factor_levels: fl_map,
+            };
+            sample_posterior_wide(
+                &wide, &term_objs, &rscales, iterations, n_chains, ci_level, seed,
+            )
+        })
+        .map_err(to_py_err)?;
+
+    posterior_result_to_py(py, &post)
+}
+
+/// Zero-copy wide RM-ANOVA multi-model exact collapsed posterior sampler from ONE streaming scan,
+/// parallelized across all models (used for BMA model-averaged posterior estimates & plots).
+#[pyfunction]
+#[pyo3(signature = (
+    cells,
+    rm_factors,
+    between_factors,
+    covariates,
+    subject_col,
+    all_terms,
+    model_specs,
+    factor_levels=None,
+    rscale_fixed=0.5,
+    rscale_random=1.0,
+    rscale_cont=0.3535533905932738,
+    rscale_effects=None,
+    ci_level=0.95
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_sample_models_posterior_wide<'py>(
+    py: Python<'py>,
+    cells: Vec<Bound<'py, PyAny>>,
+    rm_factors: Vec<(String, usize)>,
+    between_factors: Vec<(String, usize, Bound<'py, PyAny>)>,
+    covariates: Vec<(String, Bound<'py, PyAny>)>,
+    subject_col: &str,
+    all_terms: Vec<Vec<String>>,
+    model_specs: Vec<(Vec<usize>, usize, usize, u64)>,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
+    rscale_fixed: f64,
+    rscale_random: f64,
+    rscale_cont: f64,
+    rscale_effects: Option<BTreeMap<String, f64>>,
+    ci_level: f64,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let cell_bufs: Vec<PySlice<f64>> = cells
+        .iter()
+        .map(extract_f64_slice)
+        .collect::<PyResult<_>>()?;
+    if cell_bufs.is_empty() {
+        return Err(PyValueError::new_err("At least 2 RM cells are required"));
+    }
+    let n_subjects = cell_bufs[0].as_slice().len();
+
+    let bs_bufs: Vec<(String, usize, PySlice<u32>)> = between_factors
+        .into_iter()
+        .map(|(name, nl, obj)| Ok((name, nl, extract_u32_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let cov_bufs: Vec<(String, PySlice<f64>)> = covariates
+        .into_iter()
+        .map(|(name, obj)| Ok((name, extract_f64_slice(&obj)?)))
+        .collect::<PyResult<_>>()?;
+
+    let term_objs: Vec<Term> = all_terms.into_iter().map(Term::new).collect();
+    let rscales = RScaleConfig {
+        rscale_fixed,
+        rscale_random,
+        rscale_cont,
+        rscale_effects: rscale_effects.unwrap_or_default(),
+    };
+    let subj_name = subject_col.to_string();
+    let fl_map = factor_levels.unwrap_or_default();
+
+    let results = py
+        .allow_threads(|| {
+            let wide = WideRmData {
+                n_subjects,
+                subject_col: subj_name,
+                cells: cell_bufs.iter().map(|b| b.as_slice()).collect(),
+                rm_factors,
+                between_factors: bs_bufs
+                    .iter()
+                    .map(|(n, nl, b)| (n.clone(), *nl, b.as_slice()))
+                    .collect(),
+                covariates: cov_bufs
+                    .iter()
+                    .map(|(n, b)| (n.clone(), b.as_slice()))
+                    .collect(),
+                factor_levels: fl_map,
+            };
+            sample_models_posterior_wide(&wide, &term_objs, &model_specs, &rscales, ci_level)
+        })
+        .map_err(to_py_err)?;
+
+    let mut out = Vec::with_capacity(results.len());
+    for post in &results {
+        out.push(posterior_result_to_py(py, post)?);
     }
     Ok(out)
 }
@@ -1635,6 +1842,8 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_anova_bf_wide, m)?)?;
     m.add_function(wrap_pyfunction!(py_eval_models_wide, m)?)?;
     m.add_function(wrap_pyfunction!(py_sample_posterior, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sample_posterior_wide, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sample_models_posterior_wide, m)?)?;
     m.add_function(wrap_pyfunction!(py_eval_log_integrand, m)?)?;
     m.add_function(wrap_pyfunction!(py_post_hoc_comparisons, m)?)?;
     m.add_class::<mixed::PyMixedFit>()?;

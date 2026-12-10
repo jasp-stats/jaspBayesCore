@@ -267,7 +267,7 @@ pub fn build_term_block(
 }
 
 /// Standard Kronecker product `A ⊗ B`.
-fn kronecker_product(a: &DMatrix<f64>, b: &DMatrix<f64>) -> DMatrix<f64> {
+pub(crate) fn kronecker_product(a: &DMatrix<f64>, b: &DMatrix<f64>) -> DMatrix<f64> {
     let (ar, ac) = (a.nrows(), a.ncols());
     let (br, bc) = (b.nrows(), b.ncols());
     let mut out = DMatrix::zeros(ar * br, ac * bc);

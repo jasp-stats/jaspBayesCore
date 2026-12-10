@@ -1,17 +1,33 @@
-//! Parallel conjugate-conditional Gibbs sampler for Rouder et al. (2012) JZS linear models.
+//! Parallel posterior samplers for Rouder et al. (2012) JZS linear models:
 //!
-//! Draws from the exact joint posterior `p(mu, beta, sigma^2, g_1..g_m | y)`, un-whitens
-//! continuous Zellner blocks back to original covariate units, and projects reduced
-//! orthonormal contrast parameters `beta_i` back to full factor-level effects `Q_i * beta_i`.
+//! 1. **Dense conjugate-conditional Gibbs sampler (`sample_posterior`)**:
+//!    Draws from the exact joint posterior `p(mu, beta, sigma^2, g_1..g_m | y)` on a dense
+//!    `MaximalDesign`, including individual random-effect draws when requested.
+//! 2. **Exact O(1)-in-`N` collapsed posterior sampler (`sample_posterior_streaming`,
+//!    `sample_posterior_wide`, `sample_models_posterior_wide`)**:
+//!    Draws from the EXACT marginal posterior `p(g, sigma^2, mu, beta_fixed, R^2 | y)` using:
+//!    - Hybrid Metropolis-Hastings on `u = log(g)` (Laplace-centered Student-t(`df=5`) independence
+//!      move + local Gaussian random-walk move) targeting the exact collapsed `log_target(u)`,
+//!    - Exact conditional `sigma^2 | g, y ~ InvGamma((n-1)/2, 0.5 * y_ss * (1 - R^2(g)))`,
+//!    - Exact conditional `theta_K = [beta_F; gamma_C; mu - y_bar] | sigma^2, g, y`,
+//!    - Exact Gelman Bayesian `R^2` (including ALL `N` subject random effects & random slopes)
+//!      in O(1) via Cochran's orthogonal-projection theorem over pattern-collapsed clusters!
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, Matrix3};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Gamma, Normal, StandardNormal};
 use rayon::prelude::*;
 
-use crate::design::sufficient::MaximalDesign;
+use crate::design::contrasts::TermKind;
+use crate::design::sufficient::{
+    sym_pair_index, MaximalDesign, PatternCluster, SchurRandomPlan, StreamingMaximalDesign,
+    SubModelSufficient, WideRmData,
+};
+use crate::design::{RScaleConfig, Term};
 use crate::error::{BfError, Result};
+use crate::lm::integrand::SubModelEvaluator;
+use crate::lm::integrate::find_mode_and_covariance;
 use crate::lm::{ParameterSummary, PosteriorResult};
 use crate::math::special::quantile_sorted;
 
@@ -222,9 +238,888 @@ pub fn sample_posterior(
         })
         .collect();
 
-    let chain_outputs = chain_outputs?;
-    let total_samples = per_chain * n_chains;
+    summarize_chains(chain_outputs?, &full_names, per_chain * n_chains, ci_level)
+}
 
+// ============================================================================
+// Exact O(1)-in-N Collapsed Posterior Sampler (Zero Melting, Zero Approximation)
+// ============================================================================
+
+/// Sample exact marginal posteriors for `mu`, all fixed/continuous factor-level effects,
+/// `sig2`, and exact Gelman Bayesian `R^2` (including all `N` subject random effects & slopes)
+/// directly from a `StreamingMaximalDesign` in **O(1) time and O(1) memory in `N`**.
+pub fn sample_posterior_streaming(
+    design: &StreamingMaximalDesign,
+    term_indices: &[usize],
+    iterations: usize,
+    n_chains: usize,
+    ci_level: f64,
+    seed: u64,
+) -> Result<PosteriorResult> {
+    let n_chains = n_chains.max(1);
+    let per_chain = (iterations / n_chains).max(50);
+    let burnin = (per_chain / 4).max(100);
+
+    let sub = design.slice_submodel(term_indices);
+    let n = sub.n;
+    let y_mean = sub.y_sum / (n as f64);
+    let y_ss = sub.y_ss_centered;
+    let y_norm = y_ss.sqrt();
+
+    // Collect fixed & continuous terms in exact `[X_F, Z_C]` column order of `theta_k` / `beta`.
+    let mut fixed_terms: Vec<usize> = Vec::new();
+    let mut cont_terms: Vec<usize> = Vec::new();
+    for &ti in &sub.term_indices {
+        match design.terms[ti].kind {
+            TermKind::Fixed => fixed_terms.push(ti),
+            TermKind::Continuous => cont_terms.push(ti),
+            TermKind::Random => {}
+        }
+    }
+    let p_ff: usize = fixed_terms.iter().map(|&ti| design.terms[ti].width).sum();
+    let p_cont = sub.p_cont;
+    let p_f = p_ff + p_cont;
+
+    let mut ordered_f_terms = Vec::with_capacity(fixed_terms.len() + cont_terms.len());
+    ordered_f_terms.extend_from_slice(&fixed_terms);
+    ordered_f_terms.extend_from_slice(&cont_terms);
+
+    let mut full_names = vec!["mu".to_string()];
+    for &ti in &ordered_f_terms {
+        full_names.extend(design.terms[ti].level_names.iter().cloned());
+    }
+    full_names.push("sig2".to_string());
+    let n_full_params = full_names.len();
+
+    // Precompute whitened fixed/continuous column means for the pure-fixed (`schur.is_none()`) path.
+    let fixed_means = if sub.schur.is_none() {
+        Some(design.fixed_column_means(&sub))
+    } else {
+        None
+    };
+
+    let eval = SubModelEvaluator::new(sub);
+    let m = eval.dim();
+
+    // Laplace mode & covariance for Hybrid MH proposal in `u = log(g)` space (computed once).
+    let mh_setup = if m > 0 {
+        let (u_hat, f_hat, l_cov) = match find_mode_and_covariance(&eval) {
+            Ok((u, f, l, _)) if f.is_finite() => (u, f, l),
+            _ => {
+                let u: Vec<f64> = eval.suff.g_rscales.iter().map(|&r| (r * r).ln()).collect();
+                let f = eval.log_target(&u);
+                (u, f, DMatrix::identity(m, m))
+            }
+        };
+        let l_indep = &l_cov * 1.15;
+        let l_indep_inv = l_indep
+            .solve_lower_triangular(&DMatrix::identity(m, m))
+            .unwrap_or_else(|| DMatrix::identity(m, m));
+        Some((u_hat, f_hat, l_cov, l_indep, l_indep_inv))
+    } else {
+        None
+    };
+
+    let chain_outputs: Result<Vec<(Vec<Vec<f64>>, Vec<f64>)>> = (0..n_chains)
+        .into_par_iter()
+        .map(|chain_idx| {
+            let mut rng =
+                ChaCha8Rng::seed_from_u64(seed.wrapping_add(chain_idx as u64 * 104729 + 13));
+
+            let mut draws: Vec<Vec<f64>> = vec![Vec::with_capacity(per_chain); n_full_params];
+            let mut r2_draws = Vec::with_capacity(per_chain);
+
+            if m == 0 {
+                // Intercept-only null model: exact closed-form i.i.d. sampling!
+                let shape_s = 0.5 * ((n - 1) as f64);
+                let rate_s = (0.5 * y_ss).max(1e-12);
+                let gamma_dist = Gamma::new(shape_s, 1.0 / rate_s).unwrap();
+                for _ in 0..per_chain {
+                    let prec = gamma_dist.sample(&mut rng);
+                    let sig2 = (1.0 / prec).max(1e-12);
+                    let mu =
+                        y_mean + (sig2 / (n as f64)).sqrt() * rng.sample::<f64, _>(StandardNormal);
+                    draws[0].push(mu);
+                    draws[1].push(sig2);
+                    r2_draws.push(0.0);
+                }
+                return Ok((draws, r2_draws));
+            }
+
+            let (u_hat, f_hat, l_cov, l_indep, l_indep_inv) = mh_setup.as_ref().unwrap();
+            let df_prop = 5.0;
+            let mf = m as f64;
+            let eval_log_q = |u: &[f64]| -> f64 {
+                let mut diff = DVector::zeros(m);
+                for i in 0..m {
+                    diff[i] = u[i] - u_hat[i];
+                }
+                let v = l_indep_inv * diff;
+                -0.5 * (df_prop + mf) * (v.norm_squared() / df_prop).ln_1p()
+            };
+
+            let mut u_curr = u_hat.clone();
+            let mut log_f_curr = *f_hat;
+
+            // Slightly disperse chain starting points around the mode
+            if chain_idx > 0 {
+                let mut z = DVector::zeros(m);
+                for i in 0..m {
+                    z[i] = rng.sample::<f64, _>(StandardNormal);
+                }
+                let step = (l_cov * &z) * 0.25;
+                let u_try: Vec<f64> = (0..m).map(|i| u_hat[i] + step[i]).collect();
+                let f_try = eval.log_target(&u_try);
+                if f_try.is_finite() {
+                    u_curr = u_try;
+                    log_f_curr = f_try;
+                }
+            }
+            let mut log_q_curr = eval_log_q(&u_curr);
+
+            let chi2_df = Gamma::new(0.5 * df_prop, 2.0).unwrap();
+            let rw_scale = 2.38 / mf.sqrt();
+            let mut z_m = DVector::zeros(m);
+            let mut u_prop = vec![0.0; m];
+
+            // Burn-in on `u = log(g)` only (O(1), microseconds!)
+            for _ in 0..burnin {
+                mh_step_u(
+                    &eval,
+                    u_hat,
+                    l_cov,
+                    l_indep,
+                    &eval_log_q,
+                    df_prop,
+                    rw_scale,
+                    &chi2_df,
+                    &mut z_m,
+                    &mut u_prop,
+                    &mut u_curr,
+                    &mut log_f_curr,
+                    &mut log_q_curr,
+                    &mut rng,
+                );
+            }
+
+            // Sampling phase: exact collapsed draw `(sig2, mu, beta_f, R^2) | u_curr, y`
+            for _ in 0..per_chain {
+                mh_step_u(
+                    &eval,
+                    u_hat,
+                    l_cov,
+                    l_indep,
+                    &eval_log_q,
+                    df_prop,
+                    rw_scale,
+                    &chi2_df,
+                    &mut z_m,
+                    &mut u_prop,
+                    &mut u_curr,
+                    &mut log_f_curr,
+                    &mut log_q_curr,
+                    &mut rng,
+                );
+
+                let (mu, beta_f, sig2, r2) = if let Some(ref schur) = eval.suff.schur {
+                    draw_schur_conditional(schur, &u_curr, n, y_mean, y_ss, y_norm, &mut rng)?
+                } else {
+                    draw_pure_fixed_conditional(
+                        &eval.suff,
+                        fixed_means.as_ref().unwrap(),
+                        &u_curr,
+                        n,
+                        y_mean,
+                        y_ss,
+                        &mut rng,
+                    )?
+                };
+
+                // Un-whiten continuous block back to original covariate units: beta_c = R_c^{-1} * gamma_c
+                let mut beta_unwhitened = beta_f;
+                if p_cont > 0 {
+                    if let Some(ref r_inv) = eval.suff.cont_r_inv {
+                        let gamma_c = beta_unwhitened.rows(p_ff, p_cont).into_owned();
+                        let b_c = r_inv * gamma_c;
+                        beta_unwhitened.rows_mut(p_ff, p_cont).copy_from(&b_c);
+                    }
+                }
+
+                debug_assert_eq!(beta_unwhitened.len(), p_f);
+                draws[0].push(mu);
+                let mut out_idx = 1usize;
+                let mut b_pos = 0usize;
+                for &ti in &ordered_f_terms {
+                    let meta = &design.terms[ti];
+                    let w = meta.width;
+                    let b_slice = beta_unwhitened.rows(b_pos, w);
+                    if let Some(ref q_mat) = meta.unreduce_matrix {
+                        let full_eff = q_mat * b_slice;
+                        for k in 0..full_eff.len() {
+                            draws[out_idx].push(full_eff[k]);
+                            out_idx += 1;
+                        }
+                    } else {
+                        for k in 0..w {
+                            draws[out_idx].push(b_slice[k]);
+                            out_idx += 1;
+                        }
+                    }
+                    b_pos += w;
+                }
+                draws[out_idx].push(sig2);
+                r2_draws.push(r2);
+            }
+
+            Ok((draws, r2_draws))
+        })
+        .collect();
+
+    summarize_chains(chain_outputs?, &full_names, per_chain * n_chains, ci_level)
+}
+
+/// Zero-copy wide RM-ANOVA single-model collapsed posterior sampling (O(1) in `N` subjects!).
+pub fn sample_posterior_wide(
+    wide: &WideRmData<'_>,
+    terms: &[Term],
+    rscales: &RScaleConfig,
+    iterations: usize,
+    n_chains: usize,
+    ci_level: f64,
+    seed: u64,
+) -> Result<PosteriorResult> {
+    let design = StreamingMaximalDesign::build_from_wide(wide, terms, rscales)?;
+    let idx: Vec<usize> = (0..terms.len()).collect();
+    sample_posterior_streaming(&design, &idx, iterations, n_chains, ci_level, seed)
+}
+
+/// Zero-copy wide RM-ANOVA multi-model collapsed posterior sampling from ONE single-pass scan,
+/// parallelized across all requested candidate models (used for BMA model-averaged posteriors).
+///
+/// Each tuple in `model_specs` is `(term_indices, iterations, n_chains, seed)`.
+pub fn sample_models_posterior_wide(
+    wide: &WideRmData<'_>,
+    all_terms: &[Term],
+    model_specs: &[(Vec<usize>, usize, usize, u64)],
+    rscales: &RScaleConfig,
+    ci_level: f64,
+) -> Result<Vec<PosteriorResult>> {
+    let design = StreamingMaximalDesign::build_from_wide(wide, all_terms, rscales)?;
+    model_specs
+        .par_iter()
+        .map(|(idxs, iters, chains, s)| {
+            sample_posterior_streaming(&design, idxs, *iters, *chains, ci_level, *s)
+        })
+        .collect()
+}
+
+/// One Hybrid MH transition targeting the exact collapsed `log_target(u)`:
+/// Move A (Laplace-centered Student-t(`df=5`) independence proposal) +
+/// Move B (local Gaussian random-walk proposal).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mh_step_u<F>(
+    eval: &SubModelEvaluator,
+    u_hat: &[f64],
+    l_cov: &DMatrix<f64>,
+    l_indep: &DMatrix<f64>,
+    eval_log_q: &F,
+    df_prop: f64,
+    rw_scale: f64,
+    chi2_df: &Gamma<f64>,
+    z_m: &mut DVector<f64>,
+    u_prop: &mut [f64],
+    u_curr: &mut [f64],
+    log_f_curr: &mut f64,
+    log_q_curr: &mut f64,
+    rng: &mut ChaCha8Rng,
+) where
+    F: Fn(&[f64]) -> f64,
+{
+    let m = u_curr.len();
+    let mf = m as f64;
+
+    // Move A: Independence Student-t(df=5) proposal centered at u_hat
+    for i in 0..m {
+        z_m[i] = rng.sample::<f64, _>(StandardNormal);
+    }
+    let w = chi2_df.sample(rng).max(1e-12);
+    let radial = (df_prop / w).sqrt();
+    let step = l_indep * (&*z_m * radial);
+    let mut in_bounds = true;
+    for i in 0..m {
+        let val = u_hat[i] + step[i];
+        u_prop[i] = val;
+        if !(-60.0..=60.0).contains(&val) {
+            in_bounds = false;
+        }
+    }
+    if in_bounds {
+        let quad_prop = radial * radial * z_m.norm_squared();
+        let log_q_prop = -0.5 * (df_prop + mf) * (quad_prop / df_prop).ln_1p();
+        let log_f_prop = eval.log_target(u_prop);
+        if log_f_prop.is_finite() {
+            let log_alpha = (log_f_prop - log_q_prop) - (*log_f_curr - *log_q_curr);
+            let accept = log_alpha >= 0.0 || rng.gen::<f64>().max(1e-300).ln() < log_alpha;
+            if accept {
+                u_curr.copy_from_slice(u_prop);
+                *log_f_curr = log_f_prop;
+                *log_q_curr = log_q_prop;
+            }
+        }
+    }
+
+    // Move B: Local symmetric Gaussian random-walk proposal
+    for i in 0..m {
+        z_m[i] = rng.sample::<f64, _>(StandardNormal);
+    }
+    let step_rw = (l_cov * &*z_m) * rw_scale;
+    in_bounds = true;
+    for i in 0..m {
+        let val = u_curr[i] + step_rw[i];
+        u_prop[i] = val;
+        if !(-60.0..=60.0).contains(&val) {
+            in_bounds = false;
+        }
+    }
+    if in_bounds {
+        let log_f_prop = eval.log_target(u_prop);
+        if log_f_prop.is_finite() {
+            let log_alpha = log_f_prop - *log_f_curr;
+            let accept = log_alpha >= 0.0 || rng.gen::<f64>().max(1e-300).ln() < log_alpha;
+            if accept {
+                u_curr.copy_from_slice(u_prop);
+                *log_f_curr = log_f_prop;
+                *log_q_curr = eval_log_q(u_curr);
+            }
+        }
+    }
+}
+
+/// Exact conditional draw `(mu, beta_f, sig2, r2) | u, y` for pure fixed/continuous models (`k == 0`).
+fn draw_pure_fixed_conditional(
+    sub: &SubModelSufficient,
+    x_means: &DVector<f64>,
+    u: &[f64],
+    n: usize,
+    y_mean: f64,
+    y_ss: f64,
+    rng: &mut ChaCha8Rng,
+) -> Result<(f64, DVector<f64>, f64, f64)> {
+    let p = sub.p;
+    let mut a = sub.xtx_centered.clone();
+    let mut pos = 0usize;
+    for (&p_i, &ui) in sub.g_block_sizes.iter().zip(u.iter()) {
+        let inv_gi = (-ui).exp();
+        for _ in 0..p_i {
+            a[(pos, pos)] += inv_gi;
+            pos += 1;
+        }
+    }
+    let chol = a
+        .cholesky()
+        .ok_or_else(|| BfError::Numerical("Collapsed fixed precision matrix not SPD".into()))?;
+    let sol = chol.solve(&sub.xty_centered);
+    let r2_g = (sub.xty_centered.dot(&sol) / y_ss).clamp(0.0, 1.0 - 1e-15);
+
+    // Exact sig2 | g, y
+    let shape_s = 0.5 * ((n - 1) as f64);
+    let rate_s = (0.5 * y_ss * (1.0 - r2_g)).max(1e-12);
+    let prec = Gamma::new(shape_s, 1.0 / rate_s).unwrap().sample(rng);
+    let sig2 = (1.0 / prec).max(1e-12);
+    let sd = sig2.sqrt();
+
+    // Exact beta | sig2, g, y
+    let mut z = DVector::zeros(p);
+    for j in 0..p {
+        z[j] = sd * rng.sample::<f64, _>(StandardNormal);
+    }
+    let delta_beta = chol
+        .l()
+        .transpose()
+        .solve_upper_triangular(&z)
+        .ok_or_else(|| BfError::Numerical("Triangular solve failed in collapsed sampler".into()))?;
+    let beta = sol + delta_beta;
+
+    // Exact mu | beta, sig2, y
+    let mu_mean = y_mean - x_means.dot(&beta);
+    let mu = mu_mean + (sig2 / (n as f64)).sqrt() * rng.sample::<f64, _>(StandardNormal);
+
+    // Exact Gelman R^2
+    let ss_fit = beta.dot(&(&sub.xtx_centered * &beta)).max(0.0);
+    let ss_res = (y_ss - 2.0 * sub.xty_centered.dot(&beta) + ss_fit).max(0.0);
+    let r2 = if ss_fit + ss_res > 0.0 {
+        ss_fit / (ss_fit + ss_res)
+    } else {
+        0.0
+    };
+
+    Ok((mu, beta, sig2, r2))
+}
+
+/// Exact O(1)-in-`N` conditional draw `(mu, beta_f, sig2, r2) | u, y` for block-diagonal
+/// random-effects models (`SchurRandomPlan`), using Cochran's orthogonal-projection theorem
+/// on every collapsed pattern cluster so `R^2` includes ALL `N` subject random effects exactly!
+fn draw_schur_conditional(
+    schur: &SchurRandomPlan,
+    u: &[f64],
+    n: usize,
+    y_mean: f64,
+    y_ss: f64,
+    y_norm: f64,
+    rng: &mut ChaCha8Rng,
+) -> Result<(f64, DVector<f64>, f64, f64)> {
+    let p_f = schur.p_f;
+    let p_k = schur.p_k;
+    let k = schur.k_per_group;
+
+    let inv_g: Vec<f64> = u.iter().map(|&ui| (-ui).exp()).collect();
+    let group_inv_g: Vec<f64> = schur
+        .group_col_to_g
+        .iter()
+        .map(|&g_idx| inv_g[g_idx])
+        .collect();
+
+    // Pass 1: accumulate U^T B^{-1} U, U^T B^{-1} r, r^T B^{-1} r (O(1) per cluster)
+    let mut u_binv_u = DMatrix::zeros(p_k, p_k);
+    let mut u_binv_r = DVector::zeros(p_k);
+    let mut quad_r = 0.0;
+
+    enum ClusterFactor {
+        Scalar {
+            inv_b: f64,
+        },
+        Dense {
+            l_b: DMatrix<f64>,
+            b_inv: DMatrix<f64>,
+        },
+    }
+
+    let mut factors: Vec<ClusterFactor> = Vec::with_capacity(schur.clusters.len());
+
+    for cluster in &schur.clusters {
+        match cluster {
+            PatternCluster::Single(gb) => {
+                if k == 1 {
+                    let b = gb.xtx_s[(0, 0)] + group_inv_g[0];
+                    if b <= 0.0 || !b.is_finite() {
+                        return Err(BfError::Numerical("Single cluster B_s not SPD".into()));
+                    }
+                    let inv_b = 1.0 / b;
+                    let rs = gb.r_s[0];
+                    quad_r += rs * rs * inv_b;
+                    for i in 0..p_k {
+                        let ui = gb.u_s[(0, i)];
+                        u_binv_r[i] += ui * rs * inv_b;
+                        let ui_inv_b = ui * inv_b;
+                        for j in i..p_k {
+                            let inc = ui_inv_b * gb.u_s[(0, j)];
+                            u_binv_u[(i, j)] += inc;
+                            if j != i {
+                                u_binv_u[(j, i)] += inc;
+                            }
+                        }
+                    }
+                    factors.push(ClusterFactor::Scalar { inv_b });
+                } else {
+                    let mut b_s = gb.xtx_s.clone();
+                    for c in 0..k {
+                        b_s[(c, c)] += group_inv_g[c];
+                    }
+                    let chol_b = b_s
+                        .cholesky()
+                        .ok_or_else(|| BfError::Numerical("Single cluster B_s not SPD".into()))?;
+                    let w_s = chol_b.solve(&gb.r_s);
+                    quad_r += gb.r_s.dot(&w_s);
+                    u_binv_r += gb.u_s.transpose() * &w_s;
+                    let z_s = chol_b.solve(&gb.u_s);
+                    u_binv_u += gb.u_s.transpose() * &z_s;
+                    factors.push(ClusterFactor::Dense {
+                        l_b: chol_b.l(),
+                        b_inv: chol_b.inverse(),
+                    });
+                }
+            }
+            PatternCluster::Collapsed {
+                xtx_0,
+                sym_rr,
+                sym_ur,
+                sym_uu,
+                ..
+            } => {
+                if k == 1 {
+                    let b = xtx_0[(0, 0)] + group_inv_g[0];
+                    if b <= 0.0 || !b.is_finite() {
+                        return Err(BfError::Numerical("Collapsed cluster B_0 not SPD".into()));
+                    }
+                    let inv_b = 1.0 / b;
+                    quad_r += inv_b * sym_rr[0];
+                    for i in 0..p_k {
+                        u_binv_r[i] += inv_b * sym_ur[i];
+                        let row_off = i * p_k;
+                        for j in i..p_k {
+                            let inc = inv_b * sym_uu[row_off + j];
+                            u_binv_u[(i, j)] += inc;
+                            if j != i {
+                                u_binv_u[(j, i)] += inc;
+                            }
+                        }
+                    }
+                    factors.push(ClusterFactor::Scalar { inv_b });
+                } else {
+                    let mut b_0 = xtx_0.clone();
+                    for c in 0..k {
+                        b_0[(c, c)] += group_inv_g[c];
+                    }
+                    let chol_b = b_0.cholesky().ok_or_else(|| {
+                        BfError::Numerical("Collapsed cluster B_0 not SPD".into())
+                    })?;
+                    let b_inv = chol_b.inverse();
+                    let pk2 = p_k * p_k;
+                    for a in 0..k {
+                        for b in a..k {
+                            let m_ab = b_inv[(a, b)];
+                            if m_ab == 0.0 {
+                                continue;
+                            }
+                            let ab = sym_pair_index(a, b, k);
+                            quad_r += m_ab * sym_rr[ab];
+                            let ur_off = ab * p_k;
+                            let uu_off = ab * pk2;
+                            for i in 0..p_k {
+                                u_binv_r[i] += m_ab * sym_ur[ur_off + i];
+                                let row_off = uu_off + i * p_k;
+                                for j in i..p_k {
+                                    let inc = m_ab * sym_uu[row_off + j];
+                                    u_binv_u[(i, j)] += inc;
+                                    if j != i {
+                                        u_binv_u[(j, i)] += inc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    factors.push(ClusterFactor::Dense {
+                        l_b: chol_b.l(),
+                        b_inv,
+                    });
+                }
+            }
+        }
+    }
+
+    // Form Schur complement S_K and reduced RHS d_K
+    let mut s_k = &schur.ktk - &u_binv_u;
+    for (i, &g_idx) in schur.fixed_col_to_g.iter().enumerate() {
+        s_k[(i, i)] += inv_g[g_idx];
+    }
+    let d_k = &schur.r_k - &u_binv_r;
+
+    let chol_sk = s_k
+        .cholesky()
+        .ok_or_else(|| BfError::Numerical("Schur complement S_K not SPD".into()))?;
+    let sol_k = chol_sk.solve(&d_k);
+    let r2_g = (quad_r + d_k.dot(&sol_k)).clamp(0.0, 1.0 - 1e-15);
+
+    // Step 2: Exact sig2 | g, y
+    let shape_s = 0.5 * ((n - 1) as f64);
+    let rate_s = (0.5 * y_ss * (1.0 - r2_g)).max(1e-12);
+    let prec = Gamma::new(shape_s, 1.0 / rate_s).unwrap().sample(rng);
+    let sig2 = (1.0 / prec).max(1e-12);
+    let sd = sig2.sqrt();
+
+    // Step 3: Exact theta_K = [beta_F; gamma_C; mu - y_bar] | sig2, g, y
+    let mut z_k = DVector::zeros(p_k);
+    for i in 0..p_k {
+        z_k[i] = sd * rng.sample::<f64, _>(StandardNormal);
+    }
+    let delta_theta = chol_sk
+        .l()
+        .transpose()
+        .solve_upper_triangular(&z_k)
+        .ok_or_else(|| BfError::Numerical("Schur triangular solve failed".into()))?;
+    let theta_k = y_norm * &sol_k + delta_theta;
+    let mu = y_mean + theta_k[p_f];
+    let beta_f = theta_k.rows(0, p_f).into_owned();
+
+    // Step 4: Exact Gelman Bayesian R^2 (including all N subject random effects!) in O(1)
+    let f_hat_dot_y = y_norm * (y_norm * quad_r + theta_k.dot(&d_k));
+    let sum_us_bhat = y_norm * &u_binv_r - &u_binv_u * &theta_k;
+    let kt_f_hat = &schur.ktk * &theta_k + &sum_us_bhat;
+    let f_hat_dot_1 = kt_f_hat[p_f];
+
+    let mut sum_bhat_xtx_bhat = 0.0;
+    let mut df_dot_y = 0.0;
+    let mut df_dot_1 = 0.0;
+    let mut df_dot_fhat = 0.0;
+    let mut df_dot_df = 0.0;
+
+    for (cluster, factor) in schur.clusters.iter().zip(factors.iter()) {
+        match (cluster, factor) {
+            (PatternCluster::Single(gb), ClusterFactor::Scalar { inv_b }) => {
+                let xtx = gb.xtx_s[(0, 0)];
+                let u_th: f64 = (0..p_k).map(|i| gb.u_s[(0, i)] * theta_k[i]).sum();
+                let b_hat = inv_b * (y_norm * gb.r_s[0] - u_th);
+                sum_bhat_xtx_bhat += b_hat * b_hat * xtx;
+
+                let delta_b = sd * inv_b.sqrt() * rng.sample::<f64, _>(StandardNormal);
+                df_dot_y += y_norm * gb.r_s[0] * delta_b;
+                df_dot_1 += gb.u_s[(0, p_f)] * delta_b;
+                df_dot_fhat += (u_th + xtx * b_hat) * delta_b;
+                df_dot_df += xtx * delta_b * delta_b;
+            }
+            (PatternCluster::Single(gb), ClusterFactor::Dense { l_b, b_inv }) => {
+                let u_th = &gb.u_s * &theta_k;
+                let rhs = y_norm * &gb.r_s - &u_th;
+                let b_hat = b_inv * &rhs;
+                let xtx_bhat = &gb.xtx_s * &b_hat;
+                sum_bhat_xtx_bhat += b_hat.dot(&xtx_bhat);
+
+                let mut z_s = DVector::zeros(k);
+                for c in 0..k {
+                    z_s[c] = sd * rng.sample::<f64, _>(StandardNormal);
+                }
+                let delta_b = l_b
+                    .transpose()
+                    .solve_upper_triangular(&z_s)
+                    .ok_or_else(|| BfError::Numerical("Single cluster L_b solve failed".into()))?;
+                df_dot_y += y_norm * gb.r_s.dot(&delta_b);
+                df_dot_1 += gb.u_s.column(p_f).dot(&delta_b);
+                df_dot_fhat += (&u_th + &xtx_bhat).dot(&delta_b);
+                df_dot_df += delta_b.dot(&(&gb.xtx_s * &delta_b));
+            }
+            (
+                PatternCluster::Collapsed {
+                    xtx_0,
+                    count,
+                    sym_rr,
+                    sym_ur,
+                    sym_uu,
+                    ..
+                },
+                ClusterFactor::Scalar { inv_b },
+            ) => {
+                let xtx = xtx_0[(0, 0)];
+                let lambda = (xtx * inv_b).clamp(0.0, 1.0);
+                let ur_last = sym_ur[p_f];
+                let mut ur_th = 0.0;
+                let uu_last_last = sym_uu[p_f * p_k + p_f];
+                let mut uu_last_th = 0.0;
+                let mut uu_th_th = 0.0;
+                for i in 0..p_k {
+                    let ti = theta_k[i];
+                    ur_th += sym_ur[i] * ti;
+                    uu_last_th += sym_uu[p_f * p_k + i] * ti;
+                    let row_off = i * p_k;
+                    let mut row_dot = 0.0;
+                    for j in 0..p_k {
+                        row_dot += sym_uu[row_off + j] * theta_k[j];
+                    }
+                    uu_th_th += ti * row_dot;
+                }
+
+                let p11 = y_norm * y_norm * inv_b * sym_rr[0];
+                let p12 = y_norm * inv_b * ur_last;
+                let p13 = y_norm * inv_b * ur_th;
+                let p22 = inv_b * uu_last_last;
+                let p23 = inv_b * uu_last_th;
+                let p33 = inv_b * uu_th_th;
+
+                sum_bhat_xtx_bhat += lambda * (p11 - 2.0 * p13 + p33).max(0.0);
+
+                let (a1, a2, a3, w_tot) = draw_cochran_3(*count, p11, p12, p13, p22, p23, p33, rng);
+                df_dot_y += sd * a1;
+                df_dot_1 += sd * a2;
+                df_dot_fhat += sd * (lambda * a1 + (1.0 - lambda) * a3);
+                df_dot_df += sig2 * lambda * w_tot;
+            }
+            (
+                PatternCluster::Collapsed {
+                    xtx_0,
+                    count,
+                    sym_rr,
+                    sym_ur,
+                    sym_uu,
+                    ..
+                },
+                ClusterFactor::Dense { l_b, .. },
+            ) => {
+                // Pre-contract each symmetric pair `ab in 0..k_tri` with `theta_k` and `e_{p_f}` ONCE.
+                let k_tri = k * (k + 1) / 2;
+                let pk2 = p_k * p_k;
+                let mut ur_last_ab = vec![0.0; k_tri];
+                let mut ur_th_ab = vec![0.0; k_tri];
+                let mut uu_ll_ab = vec![0.0; k_tri];
+                let mut uu_lt_ab = vec![0.0; k_tri];
+                let mut uu_tt_ab = vec![0.0; k_tri];
+
+                for ab in 0..k_tri {
+                    let ur_off = ab * p_k;
+                    let uu_off = ab * pk2;
+                    ur_last_ab[ab] = sym_ur[ur_off + p_f];
+                    uu_ll_ab[ab] = sym_uu[uu_off + p_f * p_k + p_f];
+                    let mut ut = 0.0;
+                    let mut ult = 0.0;
+                    let mut utt = 0.0;
+                    for i in 0..p_k {
+                        let ti = theta_k[i];
+                        ut += sym_ur[ur_off + i] * ti;
+                        ult += sym_uu[uu_off + p_f * p_k + i] * ti;
+                        let row_off = uu_off + i * p_k;
+                        let mut rdot = 0.0;
+                        for j in 0..p_k {
+                            rdot += sym_uu[row_off + j] * theta_k[j];
+                        }
+                        utt += ti * rdot;
+                    }
+                    ur_th_ab[ab] = ut;
+                    uu_lt_ab[ab] = ult;
+                    uu_tt_ab[ab] = utt;
+                }
+
+                // Simultaneous diagonalization of B_0^{-1} and Xtx_0:
+                // M_0 = L_b^{-1} Xtx_0 L_b^{-T} = Q diag(lambda) Q^T,  T = L_b^{-T} Q
+                // => T T^T = B_0^{-1},  T^T Xtx_0 T = diag(lambda),  B_0^{-1} Xtx_0 T = T diag(lambda).
+                let l_b_inv = l_b
+                    .solve_lower_triangular(&DMatrix::identity(k, k))
+                    .ok_or_else(|| {
+                        BfError::Numerical("Collapsed cluster L_b invert failed".into())
+                    })?;
+                let mut m_0 = &l_b_inv * xtx_0 * l_b_inv.transpose();
+                for a in 0..k {
+                    for b in (a + 1)..k {
+                        let avg = 0.5 * (m_0[(a, b)] + m_0[(b, a)]);
+                        m_0[(a, b)] = avg;
+                        m_0[(b, a)] = avg;
+                    }
+                }
+                let eig_m = m_0.symmetric_eigen();
+                let t_mat = l_b_inv.transpose() * &eig_m.eigenvectors;
+
+                for j in 0..k {
+                    let lambda_j = eig_m.eigenvalues[j].clamp(0.0, 1.0);
+                    let t_j = t_mat.column(j);
+
+                    let mut c_rr = 0.0;
+                    let mut c_ur_last = 0.0;
+                    let mut c_ur_th = 0.0;
+                    let mut c_uu_ll = 0.0;
+                    let mut c_uu_lt = 0.0;
+                    let mut c_uu_tt = 0.0;
+
+                    for a in 0..k {
+                        let ta = t_j[a];
+                        for b in a..k {
+                            let h_ab = ta * t_j[b];
+                            let ab = sym_pair_index(a, b, k);
+                            c_rr += h_ab * sym_rr[ab];
+                            c_ur_last += h_ab * ur_last_ab[ab];
+                            c_ur_th += h_ab * ur_th_ab[ab];
+                            c_uu_ll += h_ab * uu_ll_ab[ab];
+                            c_uu_lt += h_ab * uu_lt_ab[ab];
+                            c_uu_tt += h_ab * uu_tt_ab[ab];
+                        }
+                    }
+
+                    let p11 = y_norm * y_norm * c_rr;
+                    let p12 = y_norm * c_ur_last;
+                    let p13 = y_norm * c_ur_th;
+                    let p22 = c_uu_ll;
+                    let p23 = c_uu_lt;
+                    let p33 = c_uu_tt;
+
+                    // Exact identity: sum_j lambda_j H_j = T diag(lambda) T^T = B_0^{-1} Xtx_0 B_0^{-1} = Q_0!
+                    sum_bhat_xtx_bhat += lambda_j * (p11 - 2.0 * p13 + p33).max(0.0);
+
+                    let (a1, a2, a3, w_tot) =
+                        draw_cochran_3(*count, p11, p12, p13, p22, p23, p33, rng);
+                    df_dot_y += sd * a1;
+                    df_dot_1 += sd * a2;
+                    df_dot_fhat += sd * (lambda_j * a1 + (1.0 - lambda_j) * a3);
+                    df_dot_df += sig2 * lambda_j * w_tot;
+                }
+            }
+        }
+    }
+
+    let f_hat_dot_fhat = theta_k.dot(&(&kt_f_hat + &sum_us_bhat)) + sum_bhat_xtx_bhat;
+    let f_dot_f = f_hat_dot_fhat + 2.0 * df_dot_fhat + df_dot_df;
+    let f_dot_1 = f_hat_dot_1 + df_dot_1;
+    let f_dot_y = f_hat_dot_y + df_dot_y;
+
+    let ss_fit = (f_dot_f - f_dot_1 * f_dot_1 / (n as f64)).max(0.0);
+    let ss_res = (y_ss - 2.0 * f_dot_y + ss_fit).max(0.0);
+    let r2 = if ss_fit + ss_res > 0.0 {
+        ss_fit / (ss_fit + ss_res)
+    } else {
+        0.0
+    };
+
+    Ok((mu, beta_f, sig2, r2))
+}
+
+/// Exact Cochran's theorem draw of `(Phi^T z, ||z||^2)` for `z ~ N(0, I_count)` given only the
+/// `3 x 3` Gram matrix `P = Phi^T Phi` (`count >= 1`), in O(1) time regardless of `count`!
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn draw_cochran_3(
+    count: usize,
+    p11: f64,
+    p12: f64,
+    p13: f64,
+    p22: f64,
+    p23: f64,
+    p33: f64,
+    rng: &mut ChaCha8Rng,
+) -> (f64, f64, f64, f64) {
+    let p3 = Matrix3::new(p11, p12, p13, p12, p22, p23, p13, p23, p33);
+    let eig = p3.symmetric_eigen();
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| eig.eigenvalues[b].total_cmp(&eig.eigenvalues[a]));
+
+    let max_d = eig.eigenvalues[order[0]].max(0.0);
+    let tol = 1e-13 * max_d.max(1e-30);
+
+    let mut a = [0.0f64; 3];
+    let mut r = 0usize;
+    let mut u_in_sq = 0.0;
+
+    for &idx in &order {
+        if r >= count {
+            break;
+        }
+        let d = eig.eigenvalues[idx];
+        if d > tol {
+            let u_draw: f64 = rng.sample(StandardNormal);
+            u_in_sq += u_draw * u_draw;
+            let scale = d.sqrt() * u_draw;
+            let col = eig.eigenvectors.column(idx);
+            a[0] += scale * col[0];
+            a[1] += scale * col[1];
+            a[2] += scale * col[2];
+            r += 1;
+        }
+    }
+
+    let w_rem = if count > r {
+        Gamma::new(0.5 * ((count - r) as f64), 2.0)
+            .unwrap()
+            .sample(rng)
+    } else {
+        0.0
+    };
+
+    (a[0], a[1], a[2], u_in_sq + w_rem)
+}
+
+/// Aggregate multi-chain parameter draws and `R^2` draws into a `PosteriorResult`.
+fn summarize_chains(
+    chain_outputs: Vec<(Vec<Vec<f64>>, Vec<f64>)>,
+    full_names: &[String],
+    total_samples: usize,
+    ci_level: f64,
+) -> Result<PosteriorResult> {
+    let n_full_params = full_names.len();
     let alpha = 0.5 * (1.0 - ci_level);
     let mut summaries = Vec::with_capacity(n_full_params);
     for p_idx in 0..n_full_params {

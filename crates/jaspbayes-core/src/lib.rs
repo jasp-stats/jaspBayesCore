@@ -11,8 +11,8 @@
 //! - **Bayesian ANOVA / ANCOVA / RM-ANOVA** (`jaspAnova` / `BayesFactor::anovaBF` / `lmBF`):
 //!   streaming O(1)-memory sufficient statistics, `O(p)` 1-block eigendecomposition,
 //!   pattern-collapsed exact Schur-complement elimination for random effects, parallel
-//!   Laplace-RQMC importance sampling, parallel conjugate-conditional Gibbs posterior sampling,
-//!   `BF_incl`, and Westfall post-hoc tests.
+//!   Laplace-RQMC importance sampling, parallel conjugate-conditional Gibbs & exact O(1)-in-`N`
+//!   collapsed posterior sampling, `BF_incl`, and Westfall post-hoc tests.
 //! - **Bayesian Frequencies** (`jaspFrequencies` / `BayesFactor::contingencyTableBF` / `abtest`):
 //!   exact Binomial, exact Multinomial, all 4 Gunel & Dickey Contingency Table sampling plans
 //!   (+ 2x2 Log Odds Ratio & Cramér's V), and deterministic exact Bayesian A/B test.
@@ -52,7 +52,10 @@ pub use frequencies::{
     MultinomialResult, OddsRatioSummary,
 };
 pub use lm::anova::{anova_bf, anova_bf_wide, eval_models_wide, lm_bf, post_hoc_comparisons};
-pub use lm::gibbs::sample_posterior;
+pub use lm::gibbs::{
+    sample_models_posterior_wide, sample_posterior, sample_posterior_streaming,
+    sample_posterior_wide,
+};
 pub use lm::{
     AnovaConfig, AnovaResult, EffectsRow, IntegrationMethod, LmBfConfig, LmBfResult,
     ModelComparisonRow, ModelPrior, ParameterSummary, PostHocRow, PosteriorResult,

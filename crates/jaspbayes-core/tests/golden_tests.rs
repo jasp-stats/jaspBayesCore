@@ -773,6 +773,7 @@ fn streaming_table_and_wide_match_dense_to_machine_precision() {
             ("cov1".to_string(), cov1_wide.as_slice()),
             ("cov2".to_string(), cov2_wide.as_slice()),
         ],
+        factor_levels: std::collections::BTreeMap::new(),
     };
     let stream_wide = StreamingMaximalDesign::build_from_wide(&wide, &terms, &rscales).unwrap();
 
@@ -1027,6 +1028,7 @@ fn streaming_wide_1m_subjects_fast_and_finite() {
         rm_factors: vec![("RM".to_string(), 2)],
         between_factors: vec![],
         covariates: vec![],
+        factor_levels: std::collections::BTreeMap::new(),
     };
     let terms = vec![Term::main("subject"), Term::main("RM")];
     let nuisance_flags = vec![true, false];
@@ -1057,4 +1059,476 @@ fn streaming_wide_1m_subjects_fast_and_finite() {
         "Expected strong log_bf10 for 0.01 shift at N=1M, got {}",
         rm_row.log_bf10
     );
+}
+
+
+// ============================================================================
+// Option C: Exact O(1)-in-N Collapsed Posterior Sampler Parity & Scale Tests
+// ============================================================================
+
+fn assert_posterior_matches(
+    dense: &jaspbayes_core::PosteriorResult,
+    collapsed: &jaspbayes_core::PosteriorResult,
+    label: &str,
+) {
+    use std::collections::HashMap;
+    let dense_map: HashMap<&str, &jaspbayes_core::ParameterSummary> = dense
+        .summaries
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    assert!(
+        !collapsed.summaries.is_empty(),
+        "[{label}] collapsed summaries must not be empty"
+    );
+
+    for cs in &collapsed.summaries {
+        let ds = dense_map.get(cs.name.as_str()).unwrap_or_else(|| {
+            panic!("[{label}] collapsed param '{}' missing from dense result", cs.name)
+        });
+        let scale = ds.sd.max(1e-3);
+        let mean_tol = 0.20 * scale + 0.02;
+        let sd_tol = 0.25 * scale + 0.02;
+        let ci_tol = 0.35 * scale + 0.03;
+
+        assert!(
+            (cs.mean - ds.mean).abs() <= mean_tol,
+            "[{label}] param '{}' mean mismatch: collapsed={:.4} vs dense={:.4} (sd={:.4}, tol={:.4})",
+            cs.name,
+            cs.mean,
+            ds.mean,
+            ds.sd,
+            mean_tol
+        );
+        assert!(
+            (cs.sd - ds.sd).abs() <= sd_tol,
+            "[{label}] param '{}' sd mismatch: collapsed={:.4} vs dense={:.4} (tol={:.4})",
+            cs.name,
+            cs.sd,
+            ds.sd,
+            sd_tol
+        );
+        assert!(
+            (cs.ci_lower - ds.ci_lower).abs() <= ci_tol,
+            "[{label}] param '{}' ci_lower mismatch: collapsed={:.4} vs dense={:.4} (tol={:.4})",
+            cs.name,
+            cs.ci_lower,
+            ds.ci_lower,
+            ci_tol
+        );
+        assert!(
+            (cs.ci_upper - ds.ci_upper).abs() <= ci_tol,
+            "[{label}] param '{}' ci_upper mismatch: collapsed={:.4} vs dense={:.4} (tol={:.4})",
+            cs.name,
+            cs.ci_upper,
+            ds.ci_upper,
+            ci_tol
+        );
+    }
+
+    // Verify exact Gelman R^2 (including ALL subject random effects & slopes!)
+    assert!(
+        (collapsed.r_squared_mean - dense.r_squared_mean).abs() < 0.025,
+        "[{label}] R^2 mean mismatch: collapsed={:.4} vs dense={:.4}",
+        collapsed.r_squared_mean,
+        dense.r_squared_mean
+    );
+    assert!(
+        (collapsed.r_squared_ci_lower - dense.r_squared_ci_lower).abs() < 0.04,
+        "[{label}] R^2 ci_lower mismatch: collapsed={:.4} vs dense={:.4}",
+        collapsed.r_squared_ci_lower,
+        dense.r_squared_ci_lower
+    );
+    assert!(
+        (collapsed.r_squared_ci_upper - dense.r_squared_ci_upper).abs() < 0.04,
+        "[{label}] R^2 ci_upper mismatch: collapsed={:.4} vs dense={:.4}",
+        collapsed.r_squared_ci_upper,
+        dense.r_squared_ci_upper
+    );
+}
+
+/// Verify exact O(1) collapsed posterior matches dense Gibbs on a 2-way RM-ANCOVA with
+/// random slopes (`k = 3`), between-subject factor, 2 correlated covariates, and interactions
+/// — both via `sample_posterior_streaming` (long) and `sample_posterior_wide` (wide, with
+/// custom non-alphabetical RM level names!).
+#[test]
+fn collapsed_posterior_matches_dense_rm_ancova_with_slopes() {
+    use std::collections::BTreeMap;
+    use jaspbayes_core::design::sufficient::{StreamingMaximalDesign, WideRmData};
+    use jaspbayes_core::{
+        sample_models_posterior_wide, sample_posterior, sample_posterior_streaming,
+        sample_posterior_wide,
+    };
+
+    let mut rng = ChaCha8Rng::seed_from_u64(314159);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+
+    let n_subj = 30usize;
+    let n_w1 = 2usize;
+    let n_w2 = 3usize;
+    let n_cells = n_w1 * n_w2;
+
+    // Deliberately non-alphabetical RM level names to test exact level-name mapping!
+    let w1_names = vec!["Pre".to_string(), "Post".to_string()];
+    let w2_names = vec!["Low".to_string(), "Mid".to_string(), "High".to_string()];
+    let bs_names = vec!["Control".to_string(), "Treated".to_string()];
+
+    let mut cells: Vec<Vec<f64>> = vec![Vec::with_capacity(n_subj); n_cells];
+    let mut bs_codes: Vec<u32> = Vec::with_capacity(n_subj);
+    let mut cov1_wide: Vec<f64> = Vec::with_capacity(n_subj);
+    let mut cov2_wide: Vec<f64> = Vec::with_capacity(n_subj);
+
+    let mut y_long = Vec::with_capacity(n_subj * n_cells);
+    let mut subj_long = Vec::with_capacity(n_subj * n_cells);
+    let mut w1_long = Vec::with_capacity(n_subj * n_cells);
+    let mut w2_long = Vec::with_capacity(n_subj * n_cells);
+    let mut bs_long = Vec::with_capacity(n_subj * n_cells);
+    let mut cov1_long = Vec::with_capacity(n_subj * n_cells);
+    let mut cov2_long = Vec::with_capacity(n_subj * n_cells);
+
+    for s in 0..n_subj {
+        let subj_int = norm.sample(&mut rng) * 1.4;
+        let subj_slope_w1 = norm.sample(&mut rng) * 0.5;
+        let b = (s % 2) as u32;
+        let c1 = 10.0 + norm.sample(&mut rng) * 2.5;
+        let c2 = 0.6 * c1 + norm.sample(&mut rng) * 1.5;
+
+        bs_codes.push(b);
+        cov1_wide.push(c1);
+        cov2_wide.push(c2);
+
+        for i1 in 0..n_w1 {
+            for i2 in 0..n_w2 {
+                let ci = i1 * n_w2 + i2;
+                let mu = 12.0
+                    + subj_int
+                    + (if i1 == 1 { 1.2 + subj_slope_w1 } else { -0.3 })
+                    + (i2 as f64 - 1.0) * 0.7
+                    + (if b == 1 { 0.9 } else { -0.9 })
+                    + (if i1 == 1 && b == 1 { 0.8 } else { 0.0 })
+                    + 0.35 * (c1 - 10.0)
+                    - 0.20 * (c2 - 6.0)
+                    + (if i1 == 1 { 0.15 } else { -0.15 }) * (c1 - 10.0)
+                    + norm.sample(&mut rng) * 0.9;
+
+                cells[ci].push(mu);
+                y_long.push(mu);
+                subj_long.push(format!("S{s:03}"));
+                w1_long.push(w1_names[i1].clone());
+                w2_long.push(w2_names[i2].clone());
+                bs_long.push(bs_names[b as usize].clone());
+                cov1_long.push(c1);
+                cov2_long.push(c2);
+            }
+        }
+    }
+
+    let mut dt = DataTable::new(y_long).unwrap();
+    dt.add_factor("subject", &subj_long, FactorKind::Random).unwrap();
+    dt.add_factor("W1", &w1_long, FactorKind::Fixed).unwrap();
+    dt.add_factor("W2", &w2_long, FactorKind::Fixed).unwrap();
+    dt.add_factor("BS", &bs_long, FactorKind::Fixed).unwrap();
+    dt.add_continuous("cov1", cov1_long).unwrap();
+    dt.add_continuous("cov2", cov2_long).unwrap();
+
+    let terms = vec![
+        Term::main("subject"),
+        Term::interaction(&["W1", "subject"]),
+        Term::interaction(&["W2", "subject"]),
+        Term::main("W1"),
+        Term::main("W2"),
+        Term::main("BS"),
+        Term::interaction(&["W1", "BS"]),
+        Term::main("cov1"),
+        Term::main("cov2"),
+        Term::interaction(&["W1", "cov1"]),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let stream_tbl = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .unwrap();
+
+    let mut factor_levels = BTreeMap::new();
+    factor_levels.insert("W1".to_string(), w1_names.clone());
+    factor_levels.insert("W2".to_string(), w2_names.clone());
+    factor_levels.insert("BS".to_string(), bs_names.clone());
+
+    let cell_slices: Vec<&[f64]> = cells.iter().map(|v| v.as_slice()).collect();
+    let wide = WideRmData {
+        n_subjects: n_subj,
+        subject_col: "subject".to_string(),
+        cells: cell_slices,
+        rm_factors: vec![("W1".to_string(), n_w1), ("W2".to_string(), n_w2)],
+        between_factors: vec![("BS".to_string(), 2, bs_codes.as_slice())],
+        covariates: vec![
+            ("cov1".to_string(), cov1_wide.as_slice()),
+            ("cov2".to_string(), cov2_wide.as_slice()),
+        ],
+        factor_levels,
+    };
+
+    let all_idx: Vec<usize> = (0..terms.len()).collect();
+    let dense_full = sample_posterior(&dense, &all_idx, 8000, 4, 0.95, 101).unwrap();
+    let stream_full = sample_posterior_streaming(&stream_tbl, &all_idx, 8000, 4, 0.95, 202).unwrap();
+    let wide_full = sample_posterior_wide(&wide, &terms, &rscales, 8000, 4, 0.95, 303).unwrap();
+
+    assert_posterior_matches(&dense_full, &stream_full, "RM-ANCOVA-k3-streaming");
+    assert_posterior_matches(&dense_full, &wide_full, "RM-ANCOVA-k3-wide");
+
+    // Also test null model (k = 1, subject only, 1D g) + 1-factor model via `sample_models_posterior_wide`
+    let null_idx = vec![0];
+    let m1_idx = vec![0, 3, 5];
+    let dense_null = sample_posterior(&dense, &null_idx, 6000, 4, 0.95, 404).unwrap();
+    let dense_m1 = sample_posterior(&dense, &m1_idx, 6000, 4, 0.95, 505).unwrap();
+    let batch = sample_models_posterior_wide(
+        &wide,
+        &terms,
+        &[
+            (null_idx.clone(), 6000, 4, 606),
+            (m1_idx.clone(), 6000, 4, 707),
+        ],
+        &rscales,
+        0.95,
+    )
+    .unwrap();
+    assert_posterior_matches(&dense_null, &batch[0], "RM-ANCOVA-null-k1-wide");
+    assert_posterior_matches(&dense_m1, &batch[1], "RM-ANCOVA-W1+BS-k1-wide");
+}
+
+/// Verify exact O(1) collapsed posterior matches dense Gibbs on an unbalanced / missing-cell
+/// mixed design containing BOTH `Collapsed` and `Single` pattern clusters!
+#[test]
+fn collapsed_posterior_matches_dense_unbalanced_missing_cells() {
+    use jaspbayes_core::design::sufficient::{PatternCluster, StreamingMaximalDesign};
+    use jaspbayes_core::{sample_posterior, sample_posterior_streaming};
+
+    let mut rng = ChaCha8Rng::seed_from_u64(777777);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+
+    let n_subj = 22usize;
+    let mut y = Vec::new();
+    let mut subj = Vec::new();
+    let mut cond = Vec::new();
+    let mut grp = Vec::new();
+    let mut cov = Vec::new();
+
+    for s in 0..n_subj {
+        let se = norm.sample(&mut rng) * 1.2;
+        let g = if s % 2 == 0 { "G1" } else { "G2" };
+        let x = norm.sample(&mut rng) * 1.8 + 4.0;
+        let cell_reps: [usize; 3] = if s < 10 {
+            [1, 1, 1]
+        } else if s < 18 {
+            [1, 1, 0]
+        } else if s < 21 {
+            [2, 0, 1]
+        } else {
+            [3, 2, 1]
+        };
+        for (ci, &reps) in cell_reps.iter().enumerate() {
+            let cname = ["C1", "C2", "C3"][ci];
+            for _ in 0..reps {
+                y.push(
+                    5.0 + se
+                        + (ci as f64) * 0.6
+                        + (if g == "G2" { 0.8 } else { -0.8 })
+                        + 0.35 * x
+                        + norm.sample(&mut rng) * 0.8,
+                );
+                subj.push(format!("S{s:02}"));
+                cond.push(cname.to_string());
+                grp.push(g.to_string());
+                cov.push(x + norm.sample(&mut rng) * 0.15);
+            }
+        }
+    }
+
+    let mut dt = DataTable::new(y).unwrap();
+    dt.add_factor("subj", &subj, FactorKind::Random).unwrap();
+    dt.add_factor("cond", &cond, FactorKind::Fixed).unwrap();
+    dt.add_factor("grp", &grp, FactorKind::Fixed).unwrap();
+    dt.add_continuous("cov", cov).unwrap();
+
+    let terms = vec![
+        Term::main("subj"),
+        Term::interaction(&["cond", "subj"]),
+        Term::main("cond"),
+        Term::main("grp"),
+        Term::main("cov"),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let streaming = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .unwrap();
+    assert!(streaming.clusters.iter().any(|c| matches!(c, PatternCluster::Single(_))));
+    assert!(streaming.clusters.iter().any(|c| matches!(c, PatternCluster::Collapsed { .. })));
+
+    let all_idx: Vec<usize> = (0..terms.len()).collect();
+    let dense_post = sample_posterior(&dense, &all_idx, 8000, 4, 0.95, 11).unwrap();
+    let stream_post = sample_posterior_streaming(&streaming, &all_idx, 8000, 4, 0.95, 22).unwrap();
+    assert_posterior_matches(&dense_post, &stream_post, "Unbalanced-k3");
+
+    // Also verify k=1 unbalanced (only random intercept, no random slopes)
+    let k1_idx = vec![0, 2, 3, 4];
+    let dense_k1 = sample_posterior(&dense, &k1_idx, 8000, 4, 0.95, 33).unwrap();
+    let stream_k1 = sample_posterior_streaming(&streaming, &k1_idx, 8000, 4, 0.95, 44).unwrap();
+    assert_posterior_matches(&dense_k1, &stream_k1, "Unbalanced-k1");
+}
+
+/// Verify exact O(1) collapsed posterior matches dense Gibbs for pure fixed ANCOVA (`k == 0`,
+/// including `factor:covariate` interactions and intercept-only `m == 0`).
+#[test]
+fn collapsed_posterior_matches_dense_pure_fixed_ancova() {
+    use jaspbayes_core::design::sufficient::StreamingMaximalDesign;
+    use jaspbayes_core::{sample_posterior, sample_posterior_streaming};
+
+    let mut rng = ChaCha8Rng::seed_from_u64(202501);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let n = 120usize;
+    let mut y = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    let mut x = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let ai = i % 3;
+        let bi = (i / 3) % 2;
+        let xv = 3.0 + norm.sample(&mut rng) * 1.5;
+        y.push(
+            7.5 + (ai as f64 - 1.0) * 1.1
+                + (if bi == 1 { 0.7 } else { -0.7 })
+                + 0.45 * (xv - 3.0)
+                + (ai as f64 - 1.0) * 0.25 * (xv - 3.0)
+                + norm.sample(&mut rng) * 0.9,
+        );
+        a.push(["A1", "A2", "A3"][ai].to_string());
+        b.push(["B1", "B2"][bi].to_string());
+        x.push(xv);
+    }
+
+    let mut dt = DataTable::new(y).unwrap();
+    dt.add_factor("A", &a, FactorKind::Fixed).unwrap();
+    dt.add_factor("B", &b, FactorKind::Fixed).unwrap();
+    dt.add_continuous("X", x).unwrap();
+
+    let terms = vec![
+        Term::main("A"),
+        Term::main("B"),
+        Term::interaction(&["A", "B"]),
+        Term::main("X"),
+        Term::interaction(&["A", "X"]),
+    ];
+    let rscales = RScaleConfig::default();
+
+    let dense = MaximalDesign::build(&dt, &terms, &rscales).unwrap();
+    let streaming = StreamingMaximalDesign::try_build_from_table(&dt, &terms, &rscales)
+        .unwrap()
+        .unwrap();
+
+    let all_idx: Vec<usize> = (0..terms.len()).collect();
+    let dense_post = sample_posterior(&dense, &all_idx, 8000, 4, 0.95, 55).unwrap();
+    let stream_post = sample_posterior_streaming(&streaming, &all_idx, 8000, 4, 0.95, 66).unwrap();
+    assert_posterior_matches(&dense_post, &stream_post, "PureFixed-ANCOVA");
+
+    // Also test intercept-only model (`m == 0`)
+    let dense_null = sample_posterior(&dense, &[], 6000, 4, 0.95, 77).unwrap();
+    let stream_null = sample_posterior_streaming(&streaming, &[], 6000, 4, 0.95, 88).unwrap();
+    assert_posterior_matches(&dense_null, &stream_null, "PureFixed-Null");
+}
+
+/// 1,000,000-subject wide RM-ANOVA posterior sampling test: verifies exact recovery of true
+/// `mu`, `RM` level effects, `sig2`, and Gelman `R^2` (including 1M subject effects!) in O(1) RAM!
+#[test]
+fn collapsed_posterior_wide_1m_subjects_fast_and_accurate() {
+    use std::collections::BTreeMap;
+    use jaspbayes_core::design::sufficient::WideRmData;
+    use jaspbayes_core::sample_posterior_wide;
+
+    let n_subj = 1_000_000usize;
+    let mut c0 = Vec::with_capacity(n_subj);
+    let mut c1 = Vec::with_capacity(n_subj);
+    // Box-Muller normal noise from fast deterministic LCG
+    let mut state: u64 = 0xfeed_face_cafe_beef;
+    let mut next_u = || -> f64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((state >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    };
+    let mut next_n = || -> f64 {
+        let u1 = next_u().max(1e-15);
+        let u2 = next_u();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+
+    // True DGP:
+    //   y_{s,0} = 10.0 - 0.5 + b_s + e_{s,0}
+    //   y_{s,1} = 10.0 + 0.5 + b_s + e_{s,1}
+    // with b_s ~ N(0, sigma_b^2 = 4.0), e_{s,c} ~ N(0, sigma_e^2 = 1.0).
+    // True mu = 10.0, RM-Pre = -0.5, RM-Post = +0.5, sig2 = 1.0.
+    // Posterior subject variance: var_fit ≈ 4.0 + 0.25 = 4.25, var_res ≈ 1.0,
+    // wait: b_s | y has shrinkage lambda = 2 / (2 + 1/4) = 8/9, posterior predictive fit variance
+    // var(f) = var(E[b|y]) + E[var(b|y)] + var(RM) = (8/9)^2*(4 + 0.5) + (1/(2+0.25)) + 0.25 = 3.5556 + 0.4444 + 0.25 = 4.25,
+    // while residual variance E[var(y - f)] ≈ 1.0 -> Gelman R^2 ≈ 4.25 / 5.25 ≈ 0.8095!
+    // Wait: check conditional residual variance for shrunk b_s!
+    // For y_bar_s = b_s + e_bar_s, y_{s,c} - f_{s,c} = (e_{s,c} - e_bar_s) + (e_bar_s - delta_s) ->
+    // E[||y - f||^2 / N] = 0.5*1.0 + 0.5*(1/2.25) + ... ≈ 0.944 -> R^2 ≈ 0.80..0.84.
+    for _ in 0..n_subj {
+        let b_s = next_n() * 2.0;
+        c0.push(9.5 + b_s + next_n());
+        c1.push(10.5 + b_s + next_n());
+    }
+
+    let mut factor_levels = BTreeMap::new();
+    factor_levels.insert("RM".to_string(), vec!["Pre".to_string(), "Post".to_string()]);
+
+    let wide = WideRmData {
+        n_subjects: n_subj,
+        subject_col: "subject".to_string(),
+        cells: vec![c0.as_slice(), c1.as_slice()],
+        rm_factors: vec![("RM".to_string(), 2)],
+        between_factors: vec![],
+        covariates: vec![],
+        factor_levels,
+    };
+    let terms = vec![Term::main("subject"), Term::main("RM")];
+
+    let post = sample_posterior_wide(
+        &wide,
+        &terms,
+        &RScaleConfig::default(),
+        2000,
+        4,
+        0.95,
+        42,
+    )
+    .unwrap();
+
+    let find = |name: &str| {
+        post.summaries
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("Missing parameter '{name}'"))
+    };
+
+    let mu = find("mu");
+    let pre = find("RM-Pre");
+    let post_lvl = find("RM-Post");
+    let sig2 = find("sig2");
+
+    assert!((mu.mean - 10.0).abs() < 0.02, "mu={:?}", mu);
+    assert!((pre.mean - (-0.5)).abs() < 0.01, "RM-Pre={:?}", pre);
+    assert!((post_lvl.mean - 0.5).abs() < 0.01, "RM-Post={:?}", post_lvl);
+    assert!((sig2.mean - 1.0).abs() < 0.02, "sig2={:?}", sig2);
+    assert!(
+        post.r_squared_mean > 0.78 && post.r_squared_mean < 0.86,
+        "Expected Gelman R^2 ~ 0.81 (incl. 1M subject random effects), got {:.4} (CI [{:.4}, {:.4}])",
+        post.r_squared_mean,
+        post.r_squared_ci_lower,
+        post.r_squared_ci_upper
+    );
+    assert!(post.r_squared_ci_lower < post.r_squared_mean && post.r_squared_mean < post.r_squared_ci_upper);
 }

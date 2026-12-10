@@ -178,7 +178,7 @@ fn chi2_ppf(p: f64, df: f64) -> f64 {
 
 /// Find the posterior mode of `log_target(u)` via damped Newton with Armijo backtracking,
 /// returning `(u_hat, f_hat, cholesky_L_of_cov, log_det_cov)`.
-fn find_mode_and_covariance(
+pub(crate) fn find_mode_and_covariance(
     eval: &SubModelEvaluator,
 ) -> Result<(Vec<f64>, f64, DMatrix<f64>, f64)> {
     let m = eval.dim();
