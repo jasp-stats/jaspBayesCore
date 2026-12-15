@@ -77,7 +77,7 @@ Gated behind the default-on `mixed` Cargo feature in `jaspbayes-core` (`cargo bu
 jaspbayes-rs/
 ├── Cargo.toml
 ├── crates/
-│   ├── jaspbayes-core/       # Pure Rust engine (zero Python dependencies)
+│   ├── jaspbayes-core/       # Pure Rust engine (zero Python/R dependencies)
 │   │   ├── src/
 │   │   │   ├── ttest/        # JZS, informed, equivalence, Mann-Whitney & Wilcoxon
 │   │   │   ├── lm/           # ANOVA, ANCOVA, RM-ANOVA, Schur, RQMC, Gibbs, post-hoc
@@ -87,6 +87,7 @@ jaspbayes-rs/
 │   │   │   └── mixed/        # BLMM/BGLMM: families, decov, nuts-rs, diagnostics, WAIC/PSIS-LOO, stanova/emmeans
 │   │   └── tests/            # Rust golden, Tier 1, & mixed-model test suites
 │   └── jaspbayes-py/         # PyO3 / maturin Python bindings (`jaspbayes_rs`)
+├── r-pkg/                    # R package (`jaspBayesCore`) via extendr, R-universe ready
 ├── examples/
 │   └── demo.rs               # End-to-end Rust demo & timing benchmark
 └── scripts/

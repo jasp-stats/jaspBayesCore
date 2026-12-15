@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "jaspBayesCore"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT OR Apache-2.0"
+description = "R extendr bindings for jaspbayes-core"
+
+[lib]
+crate-type = ["staticlib"]
+name = "jaspBayesCore"
+
+[dependencies]
+extendr-api = "0.9"
+jaspbayes-core = { path = "jaspbayes-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

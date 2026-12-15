@@ -1,0 +1,11 @@
+src/Makevars
+src/Makevars.win
+src/*.o
+src/*.so
+src/*.dll
+src/*.dylib
+src/.cargo/
+src/vendor/
+src/rust/target/
+src/rust/jaspbayes-core/
+!src/rust/Cargo.lock

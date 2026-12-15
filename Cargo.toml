@@ -10,7 +10,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["jaspbayes-rs contributors"]
-repository = "https://github.com/RensDofferhoff/jaspbayes-rs"
+repository = "https://github.com/jasp-stats/jaspBayesCore"
 description = "High-performance Rust implementation of JASP's Bayesian statistics stack with Python bindings"
 
 [workspace.dependencies]

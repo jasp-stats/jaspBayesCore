@@ -1,0 +1,31 @@
+Package: jaspBayesCore
+Title: Pure-Rust Bayesian Statistics Engine for JASP
+Version: 0.1.0
+Authors@R: c(
+    person("JASP", "Team", email = "info@jasp-stats.org", role = c("aut", "cre", "cph"))
+  )
+Description: High-performance pure-Rust implementation of JASP's core Bayesian
+    statistics stack with zero R/Stan C++ runtime dependencies. Provides exact
+    and parallel implementations of Bayesian t-tests (default JZS, informed,
+    equivalence, and non-parametric rank tests), Bayesian ANOVA, ANCOVA, and
+    O(1)-in-N Repeated Measures ANOVA, Bayesian frequency tests (Binomial,
+    Multinomial, Gunel & Dickey contingency tables, and exact A/B tests),
+    Bayesian correlations (Pearson, Kendall, Spearman), Bayesian Model Averaging
+    for linear and logistic regression, and Bayesian linear and generalized
+    linear mixed models (BLMM/BGLMM) powered by nuts-rs with WAIC, PSIS-LOO,
+    stanova tables, and estimated marginal means.
+License: MIT + file LICENSE
+URL: https://github.com/jasp-stats/jaspBayesCore
+BugReports: https://github.com/jasp-stats/jaspBayesCore/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 8.0.0
+Config/build/bootstrap: TRUE
+Config/testthat/edition: 3
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.77)
+Depends:
+    R (>= 4.2.0)
+Imports:
+    stats
+Suggests:
+    testthat (>= 3.0.0)
