@@ -5,9 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{Beta, ContinuousCDF};
-use statrs::function::beta::{beta_reg, ln_beta};
+use statrs::function::beta::ln_beta;
 
 use crate::error::{BfError, Result};
+use crate::math::special::{inv_log_beta_cdf, log_pbeta};
 use crate::ttest::Alternative;
 
 /// Result of an exact Bayesian Binomial test.
@@ -91,9 +92,9 @@ pub fn binomial_bf(
                     "One-sided 'less' test requires theta0 > 0".into(),
                 ));
             }
-            let p_post = beta_reg(post_a, post_b, theta0).max(1e-300);
-            let p_prior = beta_reg(prior_a, prior_b, theta0).max(1e-300);
-            log_marg_two_sided + p_post.ln() - p_prior.ln()
+            let log_p_post = log_pbeta(theta0, post_a, post_b);
+            let log_p_prior = log_pbeta(theta0, prior_a, prior_b);
+            log_marg_two_sided + log_p_post - log_p_prior
         }
         Alternative::Greater => {
             if theta0 >= 1.0 {
@@ -101,10 +102,10 @@ pub fn binomial_bf(
                     "One-sided 'greater' test requires theta0 < 1".into(),
                 ));
             }
-            // Exact tail identity: 1 - I_x(a, b) == I_{1-x}(b, a) (zero cancellation!)
-            let p_post = beta_reg(post_b, post_a, 1.0 - theta0).max(1e-300);
-            let p_prior = beta_reg(prior_b, prior_a, 1.0 - theta0).max(1e-300);
-            log_marg_two_sided + p_post.ln() - p_prior.ln()
+            // Exact tail identity in log-space: 1 - I_x(a, b) == I_{1-x}(b, a)
+            let log_p_post = log_pbeta(1.0 - theta0, post_b, post_a);
+            let log_p_prior = log_pbeta(1.0 - theta0, prior_b, prior_a);
+            log_marg_two_sided + log_p_post - log_p_prior
         }
     };
 
@@ -113,7 +114,7 @@ pub fn binomial_bf(
         .map_err(|e| BfError::Numerical(format!("Invalid posterior Beta: {e}")))?;
     let alpha_tail = 0.5 * (1.0 - ci_level);
 
-    // For one-sided alternatives, compute credible interval on the truncated posterior
+    // For one-sided alternatives, compute credible interval on the truncated posterior in log-space
     let (post_median, ci_lower, ci_upper) = match alternative {
         Alternative::TwoSided => (
             dist.inverse_cdf(0.5),
@@ -121,21 +122,22 @@ pub fn binomial_bf(
             dist.inverse_cdf(1.0 - alpha_tail),
         ),
         Alternative::Less => {
-            let p_cut = beta_reg(post_a, post_b, theta0);
+            let log_cut = log_pbeta(theta0, post_a, post_b);
             (
-                dist.inverse_cdf((0.5 * p_cut).clamp(1e-15, 1.0 - 1e-15)),
-                dist.inverse_cdf((alpha_tail * p_cut).clamp(1e-15, 1.0 - 1e-15)),
-                dist.inverse_cdf(((1.0 - alpha_tail) * p_cut).clamp(1e-15, 1.0 - 1e-15)),
+                inv_log_beta_cdf(0.5_f64.ln() + log_cut, post_a, post_b).clamp(0.0, theta0),
+                inv_log_beta_cdf(alpha_tail.ln() + log_cut, post_a, post_b).clamp(0.0, theta0),
+                inv_log_beta_cdf((1.0 - alpha_tail).ln() + log_cut, post_a, post_b)
+                    .clamp(0.0, theta0),
             )
         }
         Alternative::Greater => {
-            let p_cut = beta_reg(post_a, post_b, theta0);
-            let p_rem = (1.0 - p_cut).max(1e-15);
-            (
-                dist.inverse_cdf((p_cut + 0.5 * p_rem).clamp(1e-15, 1.0 - 1e-15)),
-                dist.inverse_cdf((p_cut + alpha_tail * p_rem).clamp(1e-15, 1.0 - 1e-15)),
-                dist.inverse_cdf((p_cut + (1.0 - alpha_tail) * p_rem).clamp(1e-15, 1.0 - 1e-15)),
-            )
+            // Solve for complement y = 1 - theta in [0, 1 - theta0] via reflected Beta(post_b, post_a)
+            let log_rem = log_pbeta(1.0 - theta0, post_b, post_a);
+            let q_gt = |q: f64| -> f64 {
+                let y = inv_log_beta_cdf((1.0 - q).ln() + log_rem, post_b, post_a);
+                (1.0 - y).clamp(theta0, 1.0)
+            };
+            (q_gt(0.5), q_gt(alpha_tail), q_gt(1.0 - alpha_tail))
         }
     };
 

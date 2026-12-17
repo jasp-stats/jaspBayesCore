@@ -85,6 +85,7 @@ fn parse_constraint_syntax(
     // Split into `&`-separated sub-hypotheses.
     let mut clauses = Vec::new();
     let mut all_equalities: Vec<Vec<usize>> = Vec::new();
+    let mut used_across_clauses: BTreeSet<usize> = BTreeSet::new();
 
     for raw_clause in trimmed.split('&') {
         let clause = raw_clause.trim();
@@ -95,7 +96,18 @@ fn parse_constraint_syntax(
         if tokens.is_empty() {
             continue;
         }
+        let clause_params: BTreeSet<usize> = tokens
+            .iter()
+            .filter_map(|t| if let Tok::Param(idx) = t { Some(*idx) } else { None })
+            .collect();
+        if let Some(&dup_idx) = clause_params.iter().find(|idx| used_across_clauses.contains(idx)) {
+            return Err(BfError::InvalidInput(format!(
+                "Factor level '{}' cannot appear in multiple '&' constraint clauses (matching multibridge).",
+                group_names[dup_idx]
+            )));
+        }
         let parsed = parse_tokens_to_clause(&tokens, group_names.len())?;
+        used_across_clauses.extend(clause_params);
         for eq in &parsed.equality_clusters {
             all_equalities.push(eq.clone());
         }

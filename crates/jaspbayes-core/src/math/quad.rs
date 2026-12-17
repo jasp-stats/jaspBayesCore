@@ -380,3 +380,73 @@ pub fn quad_log_inf<F: Fn(f64) -> f64>(
         (log_val, rel_err)
     }
 }
+
+/// Integrate `exp(log_f(x))` over `[a, +inf)` strictly in log-space without underflow.
+///
+/// Transforms `x = a + exp(u)` (`dx = exp(u) du`) over `u in (-inf, +inf)` and evaluates
+/// `quad_log_inf` around the global peak of `log_f(a + exp(u)) + u` (scanning both wide `u`
+/// grid and optional interior `hint_xs > a`).
+pub fn quad_log_semi_inf_upper<F: Fn(f64) -> f64>(
+    log_f: F,
+    a: f64,
+    hint_xs: &[f64],
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> (f64, f64) {
+    let log_h = |u: f64| -> f64 {
+        if u < -700.0 || u > 700.0 {
+            return f64::NEG_INFINITY;
+        }
+        let step = u.exp();
+        let x = a + step;
+        if !x.is_finite() || step == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let lf = log_f(x);
+        if lf.is_finite() {
+            lf + u
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+
+    let mut best_u = 0.0_f64;
+    let mut best_lh = log_h(best_u);
+    for ui in -40..=16 {
+        let u = ui as f64;
+        let lh = log_h(u);
+        if lh.is_finite() && lh > best_lh {
+            best_lh = lh;
+            best_u = u;
+        }
+    }
+    for &hx in hint_xs {
+        if hx > a && hx.is_finite() {
+            let u0 = (hx - a).ln();
+            for du in -10..=10 {
+                let u = u0 + (du as f64) * 0.25;
+                let lh = log_h(u);
+                if lh.is_finite() && lh > best_lh {
+                    best_lh = lh;
+                    best_u = u;
+                }
+            }
+        }
+    }
+    if !best_lh.is_finite() {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+    quad_log_inf(log_h, best_u, 2.0, eps_rel, max_subdivisions)
+}
+
+/// Integrate `exp(log_f(x))` over `(-inf, b]` strictly in log-space without underflow.
+pub fn quad_log_semi_inf_lower<F: Fn(f64) -> f64>(
+    log_f: F,
+    b: f64,
+    hint_xs: &[f64],
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> (f64, f64) {
+    let neg_hints: Vec<f64> = hint_xs.iter().map(|&x| b + (b - x)).collect();
+    quad_log_semi_inf_upper(|xp| log_f(2.0 * b - xp), b, &neg_hints, eps_rel, max_subdivisions)
+}

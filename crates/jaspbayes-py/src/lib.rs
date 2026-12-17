@@ -907,6 +907,7 @@ fn py_loglinear_bf<'py>(
         let smd = PyDict::new(py);
         smd.set_item("rank", sm.rank)?;
         smd.set_item("term_indices", &sm.term_indices)?;
+        smd.set_item("n_draws", sm.n_draws)?;
         smd.set_item("post_prob", sm.post_prob)?;
         smd.set_item("bayesian_p_value", sm.bayesian_p_value)?;
         let mut ps = Vec::with_capacity(sm.params.len());
@@ -1097,7 +1098,10 @@ fn py_spearman_bf<'py>(
     mcmc_iterations=10000,
     mcmc_chains=4,
     seed=42,
-    ci_level=0.95
+    ci_level=0.95,
+    weights=None,
+    groups=None,
+    parents=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_bas_lm<'py>(
@@ -1120,6 +1124,9 @@ fn py_bas_lm<'py>(
     mcmc_chains: usize,
     seed: u64,
     ci_level: f64,
+    weights: Option<Vec<f64>>,
+    groups: Option<Vec<Vec<usize>>>,
+    parents: Option<Vec<Vec<usize>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let p = x_cols.len();
     let pred_names = names.unwrap_or_else(|| (1..=p).map(|i| format!("x{i}")).collect());
@@ -1145,6 +1152,9 @@ fn py_bas_lm<'py>(
         prior: lin_prior,
         model_prior: mp,
         include_always: include_always.unwrap_or_default(),
+        weights,
+        groups,
+        parents,
         exact_max_p,
         mcmc_iterations,
         mcmc_chains,
@@ -1187,7 +1197,10 @@ fn py_bas_lm<'py>(
     mcmc_iterations=5000,
     mcmc_chains=4,
     seed=42,
-    ci_level=0.95
+    ci_level=0.95,
+    weights=None,
+    groups=None,
+    parents=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_bas_glm_logistic<'py>(
@@ -1212,6 +1225,9 @@ fn py_bas_glm_logistic<'py>(
     mcmc_chains: usize,
     seed: u64,
     ci_level: f64,
+    weights: Option<Vec<f64>>,
+    groups: Option<Vec<Vec<usize>>>,
+    parents: Option<Vec<Vec<usize>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let p = x_cols.len();
     let pred_names = names.unwrap_or_else(|| (1..=p).map(|i| format!("x{i}")).collect());
@@ -1235,6 +1251,9 @@ fn py_bas_glm_logistic<'py>(
         prior: log_prior,
         model_prior: mp,
         include_always: include_always.unwrap_or_default(),
+        weights,
+        groups,
+        parents,
         exact_max_p,
         mcmc_iterations,
         mcmc_chains,

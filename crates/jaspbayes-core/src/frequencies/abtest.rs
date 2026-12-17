@@ -20,8 +20,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BfError, Result};
-use crate::math::quad::{quad_finite, quad_semi_inf_lower, quad_semi_inf_upper};
-use crate::math::special::{log_dnorm, logsumexp, norm_cdf};
+use crate::math::quad::{quad_finite, quad_log_semi_inf_lower, quad_log_semi_inf_upper};
+use crate::math::special::{log_dnorm, log_norm_cdf, log_norm_sf, log1mexp, logsumexp};
 
 /// Prior specification for the Bayesian A/B test (matching `abtest::ab_test`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,9 +162,9 @@ pub fn ab_test_bf(
     prior: &AbTestPrior,
     ci_level: f64,
 ) -> Result<AbTestResult> {
-    if n1 == 0 || n2 == 0 || y1 > n1 || y2 > n2 {
+    if y1 > n1 || y2 > n2 {
         return Err(BfError::InvalidInput(
-            "Require n1 >= 1, n2 >= 1, 0 <= y1 <= n1, 0 <= y2 <= n2".into(),
+            "Require n1 >= 0, n2 >= 0, 0 <= y1 <= n1, 0 <= y2 <= n2".into(),
         ));
     }
     if prior.sigma_psi <= 0.0
@@ -198,10 +198,14 @@ pub fn ab_test_bf(
             + log_inner_beta_integral(psi, fy1, fn1, fy2, fn2, prior.mu_beta, prior.sigma_beta)
     };
 
-    // Rough empirical log odds ratio center (Haldane-Anscombe smoothed)
+    // Rough empirical log odds ratio center (Haldane-Anscombe smoothed; prior mode if n1==0 && n2==0)
     let p1_hat = (fy1 + 0.5) / (fn1 + 1.0);
     let p2_hat = (fy2 + 0.5) / (fn2 + 1.0);
-    let psi_init = (p2_hat / (1.0 - p2_hat)).ln() - (p1_hat / (1.0 - p1_hat)).ln();
+    let psi_init = if n1 == 0 && n2 == 0 {
+        prior.mu_psi
+    } else {
+        (p2_hat / (1.0 - p2_hat)).ln() - (p1_hat / (1.0 - p1_hat)).ln()
+    };
     let se_init =
         (1.0 / (fy1 + 0.5) + 1.0 / (fn1 - fy1 + 0.5) + 1.0 / (fy2 + 0.5) + 1.0 / (fn2 - fy2 + 0.5))
             .sqrt()
@@ -264,42 +268,48 @@ pub fn ab_test_bf(
     let z_unnorm = cum[n_grid];
     let log_m1 = h_peak + z_unnorm.ln();
 
-    // Exact posterior PDF helper (only needed if 0.0 is outside the grid)
-    let post_pdf = |psi: f64| -> f64 {
-        let lp = h_psi(psi) - log_m1;
-        if lp < -740.0 || !lp.is_finite() {
-            0.0
-        } else {
-            lp.exp()
-        }
-    };
-
-    // 4. Exact P(psi < 0 | y, H1) and P(psi > 0 | y, H1)
-    let (post_prob_pos, post_prob_neg) = if 0.0 > lo_grid + dx && 0.0 < hi_grid - dx {
-        // Integrate strictly on [lo_grid, 0.0] using the grid + one exact GK15 on the fractional cell
+    // 4. Exact log P(psi < 0 | y, H1) and log P(psi > 0 | y, H1) without 1e-300 clamping
+    let (log_post_pos, log_post_neg) = if 0.0 > lo_grid + dx && 0.0 < hi_grid - dx {
+        // Interior boundary: grid cell integral is well-resolved (>~1e-20)
         let idx = ((0.0 - lo_grid) / dx).floor() as usize;
         let x_left = grid_vals[idx].0;
+        let post_pdf = |psi: f64| -> f64 {
+            let lp = h_psi(psi) - log_m1;
+            if lp < -740.0 || !lp.is_finite() {
+                0.0
+            } else {
+                lp.exp()
+            }
+        };
         let frac = quad_finite(post_pdf, x_left, 0.0, 1e-13, 1e-11, 8).value;
         let neg = (cum[idx] / z_unnorm + frac).clamp(0.0, 1.0);
-        ((1.0 - neg).max(1e-300), neg.max(1e-300))
+        if neg > 1e-15 && neg < 1.0 - 1e-15 {
+            ((1.0 - neg).ln(), neg.ln())
+        } else if neg <= 1e-15 {
+            let lp_neg = (quad_log_semi_inf_lower(h_psi, 0.0, &[psi_mode], 1e-11, 128).0 - log_m1).min(0.0);
+            let lp_pos = if lp_neg < 0.0 { log1mexp(-lp_neg) } else { f64::NEG_INFINITY };
+            (lp_pos, lp_neg)
+        } else {
+            let lp_pos = (quad_log_semi_inf_upper(h_psi, 0.0, &[psi_mode], 1e-11, 128).0 - log_m1).min(0.0);
+            let lp_neg = if lp_pos < 0.0 { log1mexp(-lp_pos) } else { f64::NEG_INFINITY };
+            (lp_pos, lp_neg)
+        }
     } else if psi_mode >= 0.0 {
-        let neg = quad_semi_inf_lower(post_pdf, 0.0, 1e-13, 1e-10, 48)
-            .value
-            .clamp(0.0, 1.0);
-        ((1.0 - neg).max(1e-300), neg.max(1e-300))
+        let lp_neg = (quad_log_semi_inf_lower(h_psi, 0.0, &[psi_mode], 1e-11, 128).0 - log_m1).min(0.0);
+        let lp_pos = if lp_neg < 0.0 { log1mexp(-lp_neg) } else { f64::NEG_INFINITY };
+        (lp_pos, lp_neg)
     } else {
-        let pos = quad_semi_inf_upper(post_pdf, 0.0, 1e-13, 1e-10, 48)
-            .value
-            .clamp(0.0, 1.0);
-        (pos.max(1e-300), (1.0 - pos).max(1e-300))
+        let lp_pos = (quad_log_semi_inf_upper(h_psi, 0.0, &[psi_mode], 1e-11, 128).0 - log_m1).min(0.0);
+        let lp_neg = if lp_pos < 0.0 { log1mexp(-lp_pos) } else { f64::NEG_INFINITY };
+        (lp_pos, lp_neg)
     };
 
-    let prior_prob_neg = norm_cdf(0.0, prior.mu_psi, prior.sigma_psi).clamp(1e-300, 1.0);
-    let prior_prob_pos = (1.0 - norm_cdf(0.0, prior.mu_psi, prior.sigma_psi)).clamp(1e-300, 1.0);
+    let log_prior_neg = log_norm_cdf(0.0, prior.mu_psi, prior.sigma_psi);
+    let log_prior_pos = log_norm_sf(0.0, prior.mu_psi, prior.sigma_psi);
 
     let log_bf10 = log_m1 - log_m0;
-    let log_bf_plus_0 = log_bf10 + post_prob_pos.ln() - prior_prob_pos.ln();
-    let log_bf_minus_0 = log_bf10 + post_prob_neg.ln() - prior_prob_neg.ln();
+    let log_bf_plus_0 = log_bf10 + log_post_pos - log_prior_pos;
+    let log_bf_minus_0 = log_bf10 + log_post_neg - log_prior_neg;
 
     // Posterior model probabilities [H1, H+, H-, H0]
     let log_bfs = [log_bf10, log_bf_plus_0, log_bf_minus_0, 0.0];

@@ -588,51 +588,16 @@ fn compute_stanova_tables(
             });
         } else if cont_vars.len() == 1 {
             // Factor x Continuous interaction -> conditional slope at each factor level combo
-            // (with diff_intercept subtracting the overall average slope, matching stanova!)
-            let base_slope = compiled
-                .trend_row_for_cell(&cont_vars[0], &empty_f, &empty_c)
-                .unwrap();
+            // (stanova evaluates conditional slopes directly regardless of diff_intercept)
             let cells = cartesian_factor_cells(&factor_vars);
             let mut rows = Vec::with_capacity(cells.len());
             for (label, fmap) in cells {
                 let cell_slope = compiled
                     .trend_row_for_cell(&cont_vars[0], &fmap, &empty_c)
                     .unwrap();
-                let weights: Vec<f64> = if diff_intercept {
-                    cell_slope
-                        .iter()
-                        .zip(&base_slope)
-                        .map(|(&a, &b)| a - b)
-                        .collect()
-                } else {
-                    cell_slope
-                };
                 rows.push(project_and_summarize(
                     &label,
-                    &weights,
-                    fixed_draws,
-                    ci_level,
-                ));
-            }
-            tables.push(StanovaTermTable {
-                term: ft.term.label(),
-                kind: if diff_intercept {
-                    "deviation".to_string()
-                } else {
-                    "trend".to_string()
-                },
-                rows,
-            });
-        } else {
-            // Continuous x Continuous interaction -> raw slope coefficient(s)
-            let mut rows = Vec::with_capacity(ft.col_len);
-            let offset = usize::from(compiled.include_intercept);
-            for k in 0..ft.col_len {
-                let mut w = vec![0.0; compiled.layout.n_beta + offset];
-                w[offset + ft.col_start + k] = 1.0;
-                rows.push(project_and_summarize(
-                    &ft.col_names[k],
-                    &w,
+                    &cell_slope,
                     fixed_draws,
                     ci_level,
                 ));
@@ -642,6 +607,36 @@ fn compute_stanova_tables(
                 kind: "trend".to_string(),
                 rows,
             });
+        } else {
+            // Continuous x Continuous (or multi-cont + factor) -> 3-level M-SD/M/M+SD simple slopes for cont_vars[0]
+            let focal = &cont_vars[0];
+            let mut cond_vars: Vec<String> = factor_vars.iter().map(|(v, _)| v.clone()).collect();
+            cond_vars.extend(cont_vars[1..].iter().cloned());
+            if let Ok(grid) = build_reference_grid(compiled, &cond_vars, 1.0) {
+                let mut rows = Vec::with_capacity(grid.len());
+                for (cell_labels, fmap, cmap) in grid {
+                    if let Ok(w) = compiled.trend_row_for_cell(focal, &fmap, &cmap) {
+                        let lbl = cond_vars
+                            .iter()
+                            .map(|cv| {
+                                let val = cell_labels.get(cv).map(String::as_str).unwrap_or("");
+                                if cont_vars[1..].contains(cv) {
+                                    format!("{cv}={val}")
+                                } else {
+                                    val.to_string()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(":");
+                        rows.push(project_and_summarize(&lbl, &w, fixed_draws, ci_level));
+                    }
+                }
+                tables.push(StanovaTermTable {
+                    term: ft.term.label(),
+                    kind: "trend".to_string(),
+                    rows,
+                });
+            }
         }
     }
 
@@ -681,8 +676,9 @@ fn cartesian_factor_cells(
     let mut acc: Vec<(Vec<String>, BTreeMap<String, usize>)> = vec![(Vec::new(), BTreeMap::new())];
     for (var, levels) in factors {
         let mut next = Vec::with_capacity(acc.len() * levels.len());
-        for (labels, fmap) in &acc {
-            for (idx, lvl) in levels.iter().enumerate() {
+        // Outer loop on `levels` keeps the FIRST factor varying fastest (R expand.grid order)
+        for (idx, lvl) in levels.iter().enumerate() {
+            for (labels, fmap) in &acc {
                 let mut nl = labels.clone();
                 nl.push(lvl.clone());
                 let mut nm = fmap.clone();
@@ -851,8 +847,9 @@ fn build_reference_grid(
         match meta {
             PredictorMeta::Factor { levels, .. } => {
                 let mut next = Vec::with_capacity(acc.len() * levels.len());
-                for (cl, fm, cm) in &acc {
-                    for (idx, lvl) in levels.iter().enumerate() {
+                // Outer loop on `levels` keeps the FIRST predictor varying fastest (R expand.grid order)
+                for (idx, lvl) in levels.iter().enumerate() {
+                    for (cl, fm, cm) in &acc {
                         let mut ncl = cl.clone();
                         ncl.insert(var.clone(), lvl.clone());
                         let mut nfm = fm.clone();
@@ -869,8 +866,8 @@ fn build_reference_grid(
                     vec![*mean]
                 };
                 let mut next = Vec::with_capacity(acc.len() * vals.len());
-                for (cl, fm, cm) in &acc {
-                    for &v in &vals {
+                for &v in &vals {
+                    for (cl, fm, cm) in &acc {
                         let mut ncl = cl.clone();
                         ncl.insert(var.clone(), format!("{v:.4}"));
                         let mut ncm = cm.clone();

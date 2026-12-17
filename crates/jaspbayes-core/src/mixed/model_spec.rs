@@ -338,13 +338,16 @@ impl CompiledMixedModel {
         }
 
         // Exact rstanarm default_prior_intercept(family):
-        // Gaussian(identity) -> N(mean(y), 2.5 * sd(y)); otherwise N(0, 2.5)
-        let (intercept_loc, intercept_scale) =
-            if config.family == Family::Gaussian && config.link == Link::Identity {
+        // Gaussian (any link) -> N(y_mean if Identity else 0.0, 2.5 * y_sd); non-Gaussian -> N(0, 2.5)
+        let (intercept_loc, intercept_scale) = if config.family == Family::Gaussian {
+            if config.link == Link::Identity {
                 (y_mean, 2.5 * y_sd)
             } else {
-                (0.0, 2.5)
-            };
+                (0.0, 2.5 * y_sd)
+            }
+        } else {
+            (0.0, 2.5)
+        };
 
         let aux_rate = if config.family == Family::Gaussian {
             1.0 / y_sd

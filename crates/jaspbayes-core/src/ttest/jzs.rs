@@ -260,7 +260,13 @@ pub fn sequential_one_sample(
     (2..=x.len())
         .into_par_iter()
         .map(|k| {
-            let res = one_sample_ttest_bf(&x[..k], mu0, prior, alternative)?;
+            let sub = &x[..k];
+            let (mean, sd) = sample_mean_sd(sub);
+            if sd == 0.0 || !sd.is_finite() {
+                return Ok((k, 0.0));
+            }
+            let t = (mean - mu0) / (sd / (sub.len() as f64).sqrt());
+            let res = dispatch_prior_ttest(t, sub.len(), None, prior, alternative)?;
             Ok((k, res.log_bf10))
         })
         .collect()

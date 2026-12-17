@@ -1,9 +1,11 @@
 //! Core special functions, log-space utilities, probability distributions,
 //! and exact log-space noncentral Student-t PDF.
 
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{LN_2, PI, SQRT_2};
 
-use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
+use statrs::distribution::{Beta as StatrsBeta, ContinuousCDF, Normal, StudentsT};
+use statrs::function::beta::{beta_reg, ln_beta};
+use statrs::function::erf::erfc;
 use statrs::function::gamma::ln_gamma;
 
 use crate::math::quad::quad_finite;
@@ -284,4 +286,209 @@ pub fn sample_mean_sd(xs: &[f64]) -> (f64, f64) {
     let mean = xs.iter().sum::<f64>() / n;
     let var = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
     (mean, var.sqrt())
+}
+
+/// Underflow-free `ln(Phi(z))` (standard normal log-CDF) accurate across all `z in R`.
+#[inline]
+pub fn log_ndtr(z: f64) -> f64 {
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    if z > 8.0 {
+        let q = 0.5 * erfc(z / SQRT_2);
+        if q == 0.0 {
+            let z2 = z * z;
+            let corr = 1.0 - 1.0 / z2 + 3.0 / (z2 * z2);
+            let q_asym = (-0.5 * z2 - LN_SQRT_2PI - z.ln()).exp() * corr;
+            return (-q_asym).ln_1p();
+        }
+        return (-q).ln_1p();
+    }
+    if z >= -25.0 {
+        let p = 0.5 * erfc(-z / SQRT_2);
+        if p > 0.0 {
+            return p.ln();
+        }
+    }
+    // Asymptotic continued-fraction/Mills series for z < -25 (zero underflow)
+    let inv_z2 = 1.0 / (z * z);
+    // Asymptotic expansion: 1 - 1/z^2 + 3/z^4 - 15/z^6 + 105/z^8 - 945/z^10
+    let series = 1.0
+        + inv_z2 * (-1.0 + inv_z2 * (3.0 + inv_z2 * (-15.0 + inv_z2 * (105.0 - 945.0 * inv_z2))));
+    -0.5 * z * z - LN_SQRT_2PI - (-z).ln() + series.max(1e-12).ln()
+}
+
+/// Log-CDF `ln P(X <= x)` for `X ~ Normal(mean, sd)`.
+#[inline]
+pub fn log_norm_cdf(x: f64, mean: f64, sd: f64) -> f64 {
+    log_ndtr((x - mean) / sd)
+}
+
+/// Log-SF `ln P(X > x)` for `X ~ Normal(mean, sd)`.
+#[inline]
+pub fn log_norm_sf(x: f64, mean: f64, sd: f64) -> f64 {
+    log_ndtr(-(x - mean) / sd)
+}
+
+/// Log-space inverse normal CDF given `log_p <= 0`, handling extreme tails cleanly.
+#[inline]
+pub fn log_norm_ppf(log_p: f64, mean: f64, sd: f64) -> f64 {
+    if log_p >= 0.0 {
+        return f64::INFINITY;
+    }
+    if log_p == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if log_p > -30.0 {
+        let p = log_p.exp();
+        if p >= 1e-15 && p <= 1.0 - 1e-15 {
+            return norm_ppf(p, mean, sd);
+        }
+    }
+    // Asymptotic init for extreme left tail log_p <= -30, then Newton in log-space
+    let t = (-2.0 * log_p).max(1.0);
+    let mut z = -(t - (PI * t).ln()).max(1.0).sqrt();
+    for _ in 0..8 {
+        let cur = log_ndtr(z);
+        let diff = cur - log_p;
+        if diff.abs() < 1e-12 {
+            break;
+        }
+        let log_slope = (-0.5 * z * z - LN_SQRT_2PI) - cur;
+        let step = diff / log_slope.exp();
+        z -= step.clamp(-5.0, 5.0);
+    }
+    mean + sd * z
+}
+
+/// Lower-tail continued fraction for `ln I_x(a, b)` valid without cancellation when `x <= (a+1)/(a+b+2)`.
+fn log_pbeta_cf_lower(x: f64, a: f64, b: f64) -> f64 {
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0_f64;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < 1e-300 {
+        d = 1e-300;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=2500 {
+        let mf = m as f64;
+        let m2 = 2.0 * mf;
+        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+
+        let aa2 = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa2 * d;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = 1.0 + aa2 / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() <= 1e-15 {
+            break;
+        }
+    }
+    a * x.ln() + b * (-x).ln_1p() - ln_beta(a, b) - a.ln() + h.ln()
+}
+
+/// Underflow-free regularized incomplete beta log-CDF `ln I_x(a, b)` matching R `pbeta(x, a, b, log.p = TRUE)`.
+pub fn log_pbeta(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x >= 1.0 {
+        return 0.0;
+    }
+    if x <= (a + 1.0) / (a + b + 2.0) {
+        log_pbeta_cf_lower(x, a, b)
+    } else {
+        let log_q = log_pbeta_cf_lower(1.0 - x, b, a);
+        if log_q >= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            log1mexp(-log_q)
+        }
+    }
+}
+
+/// Underflow-free log upper-tail `ln(1 - I_x(a, b)) = ln I_{1-x}(b, a)`.
+#[inline]
+pub fn log_pbeta_upper(x: f64, a: f64, b: f64) -> f64 {
+    log_pbeta(1.0 - x, b, a)
+}
+
+/// Invert `ln I_x(a, b) == log_p` on `x in (0, 1)` without 1e-15 probability clamping.
+pub fn inv_log_beta_cdf(log_p: f64, a: f64, b: f64) -> f64 {
+    if log_p >= 0.0 {
+        return 1.0;
+    }
+    if log_p == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if log_p > -32.0 {
+        let p = log_p.exp();
+        if p >= 1e-14 && p <= 1.0 - 1e-14 {
+            if let Ok(dist) = StatrsBeta::new(a, b) {
+                return dist.inverse_cdf(p);
+            }
+        }
+    }
+    // Bisection in logit space u = ln(x / (1 - x))
+    let mut lo = -80.0_f64;
+    let mut hi = 80.0_f64;
+    let logit_to_x = |u: f64| -> f64 {
+        if u >= 0.0 {
+            1.0 / (1.0 + (-u).exp())
+        } else {
+            let e = u.exp();
+            e / (1.0 + e)
+        }
+    };
+    while log_pbeta(logit_to_x(lo), a, b) > log_p && lo > -1e5 {
+        lo *= 2.0;
+    }
+    while log_pbeta(logit_to_x(hi), a, b) < log_p && hi < 1e5 {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let xm = logit_to_x(mid);
+        if (hi - lo) < 1e-13 {
+            return xm;
+        }
+        if log_pbeta(xm, a, b) < log_p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    logit_to_x(0.5 * (lo + hi))
+}
+
+/// Student-t CDF for arbitrary location, scale, df (used by `regression/mod.rs` BMA mixture CI).
+#[inline]
+pub fn t_cdf_scaled(x: f64, location: f64, scale: f64, df: f64) -> f64 {
+    t_cdf((x - location) / scale, df)
+}
+
+#[allow(dead_code)]
+#[inline]
+fn _keep_beta_reg_imported(a: f64, b: f64, x: f64) -> f64 {
+    beta_reg(a, b, x)
 }

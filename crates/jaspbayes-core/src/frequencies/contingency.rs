@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use statrs::function::gamma::ln_gamma;
 
 use crate::error::{BfError, Result};
-use crate::math::special::{logsumexp, norm_cdf, norm_ppf, quantile_sorted};
+use crate::math::special::{log_norm_cdf, log_norm_ppf, log_norm_sf, logsumexp, quantile_sorted};
 use crate::ttest::Alternative;
 
 /// Contingency table sampling plan (Gunel & Dickey, 1974).
@@ -280,6 +280,7 @@ pub fn contingency_table_bf_ext(
             .collect();
 
         for _ in 0..posterior_samples {
+            let mut eff_n = n;
             match sampling {
                 ContingencySampling::IndependentMultinomialRows => {
                     for r in 0..rows {
@@ -316,6 +317,9 @@ pub fn contingency_table_bf_ext(
                         probs[i] = g;
                         s += g;
                     }
+                    if sampling == ContingencySampling::Poisson {
+                        eff_n = s;
+                    }
                     for p in &mut probs {
                         *p /= s;
                     }
@@ -337,16 +341,29 @@ pub fn contingency_table_bf_ext(
                     c_marg[c] += p;
                 }
             }
-            let mut phi2 = 0.0;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let exp_p = r_marg[r] * c_marg[c];
-                    if exp_p > 0.0 {
-                        let d = probs[r * cols + c] - exp_p;
-                        phi2 += d * d / exp_p;
+            let phi2 = if rows == 2 && cols == 2 {
+                // Match R stats::chisq.test(correct = TRUE) Yates continuity correction on 2x2 tables
+                let marg_prod = r_marg[0] * r_marg[1] * c_marg[0] * c_marg[1];
+                if marg_prod > 0.0 && eff_n > 0.0 {
+                    let ad_bc = (probs[0] * probs[3] - probs[1] * probs[2]).abs();
+                    let adj = (ad_bc - 0.5 / eff_n).max(0.0);
+                    (adj * adj) / marg_prod
+                } else {
+                    0.0
+                }
+            } else {
+                let mut p2 = 0.0;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let exp_p = r_marg[r] * c_marg[c];
+                        if exp_p > 0.0 {
+                            let d = probs[r * cols + c] - exp_p;
+                            p2 += d * d / exp_p;
+                        }
                     }
                 }
-            }
+                p2
+            };
             cv_draws.push((phi2 / min_dim).max(0.0).sqrt());
         }
 
@@ -439,25 +456,29 @@ fn summarize_lor_draws(
     let hi_p = 1.0 - lo_p;
     match alternative {
         Alternative::Greater => {
-            let ra = 1.0 - norm_cdf(0.0, mean, sd);
-            let la = 1.0 - ra;
+            let log_ra = log_norm_sf(0.0, mean, sd);
+            let q_gt = |q: f64| -> f64 {
+                let lp_upper = (1.0 - q).ln() + log_ra;
+                (2.0 * mean - log_norm_ppf(lp_upper, mean, sd)).max(0.0)
+            };
             OddsRatioSummary {
                 mean,
-                median: norm_ppf(la + ra * 0.5, mean, sd),
+                median: q_gt(0.5),
                 sd,
-                ci_lower: norm_ppf(la + ra * lo_p, mean, sd),
-                ci_upper: norm_ppf(la + ra * hi_p, mean, sd),
+                ci_lower: q_gt(lo_p),
+                ci_upper: q_gt(hi_p),
                 ci_level,
             }
         }
         Alternative::Less => {
-            let la = norm_cdf(0.0, mean, sd);
+            let log_la = log_norm_cdf(0.0, mean, sd);
+            let q_lt = |q: f64| -> f64 { log_norm_ppf(q.ln() + log_la, mean, sd).min(0.0) };
             OddsRatioSummary {
                 mean,
-                median: norm_ppf(la * 0.5, mean, sd),
+                median: q_lt(0.5),
                 sd,
-                ci_lower: norm_ppf(la * lo_p, mean, sd),
-                ci_upper: norm_ppf(la * hi_p, mean, sd),
+                ci_lower: q_lt(lo_p),
+                ci_upper: q_lt(hi_p),
                 ci_level,
             }
         }

@@ -6,8 +6,9 @@ pub mod linear;
 pub mod logistic;
 
 use crate::error::{BfError, Result};
-use statrs::function::gamma::ln_gamma;
+use crate::math::special::t_cdf;
 use statrs::distribution::{ContinuousCDF, Normal};
+use statrs::function::gamma::ln_gamma;
 
 pub use linear::bas_lm;
 pub use logistic::bas_glm_logistic;
@@ -236,8 +237,13 @@ pub struct BasLinearConfig {
     pub model_prior: BasModelPrior,
     /// 0-based predictor indices forced into every model (nuisance terms).
     pub include_always: Vec<usize>,
-    /// Maximum number of free predictors for exact enumeration (`2^p_free`).
-    /// Above this threshold, parallel MC3 MCMC sampling is used. Default: `16`.
+    /// Optional positive observation weights (length `n`, matching `BAS::bas.lm(..., weights=...)`).
+    pub weights: Option<Vec<f64>>,
+    /// Optional grouped predictor indices (e.g. factor dummy columns entering/exiting together).
+    pub groups: Option<Vec<Vec<usize>>>,
+    /// Optional marginal heredity parents per predictor (`parents[j]` must be included whenever `j` is).
+    pub parents: Option<Vec<Vec<usize>>>,
+    /// Maximum number of free predictor units for exact enumeration (`2^p_free`). Default: `16`.
     pub exact_max_p: usize,
     /// Number of MC3 iterations per chain when sampling (default: `10_000`).
     pub mcmc_iterations: usize,
@@ -255,6 +261,9 @@ impl Default for BasLinearConfig {
             prior: BasLinearPrior::default(),
             model_prior: BasModelPrior::default(),
             include_always: Vec::new(),
+            weights: None,
+            groups: None,
+            parents: None,
             exact_max_p: 16,
             mcmc_iterations: 10_000,
             mcmc_chains: 4,
@@ -271,7 +280,13 @@ pub struct BasLogisticConfig {
     pub model_prior: BasModelPrior,
     /// 0-based predictor indices forced into every model (nuisance terms).
     pub include_always: Vec<usize>,
-    /// Maximum number of free predictors for exact enumeration (`2^p_free`). Default: `13`.
+    /// Optional non-negative observation weights (length `n`, matching `BAS::bas.glm(..., weights=...)`).
+    pub weights: Option<Vec<f64>>,
+    /// Optional grouped predictor indices (e.g. factor dummy columns entering/exiting together).
+    pub groups: Option<Vec<Vec<usize>>>,
+    /// Optional marginal heredity parents per predictor (`parents[j]` must be included whenever `j` is).
+    pub parents: Option<Vec<Vec<usize>>>,
+    /// Maximum number of free predictor units for exact enumeration (`2^p_free`). Default: `13`.
     pub exact_max_p: usize,
     /// Number of MC3 iterations per chain when sampling (default: `5_000`).
     pub mcmc_iterations: usize,
@@ -289,6 +304,9 @@ impl Default for BasLogisticConfig {
             prior: BasLogisticPrior::default(),
             model_prior: BasModelPrior::default(),
             include_always: Vec::new(),
+            weights: None,
+            groups: None,
+            parents: None,
             exact_max_p: 13,
             mcmc_iterations: 5_000,
             mcmc_chains: 4,
@@ -364,6 +382,8 @@ pub(crate) struct EvaluatedModel {
     pub log_prior_raw: f64,
     pub fit_stat: f64,
     pub shrinkage: f64,
+    /// Component residual degrees of freedom (`n - 1 - k` for linear Student-t CI; `f64::INFINITY` for normal).
+    pub df_resid: f64,
     /// Conditional posterior mean for `[intercept, pred_0, ..., pred_{p-1}]` (0 if excluded).
     pub cond_mean: Vec<f64>,
     /// Conditional posterior SD for `[intercept, pred_0, ..., pred_{p-1}]` (0 if excluded).
@@ -539,9 +559,9 @@ fn bma_mixture_ci(
 ) -> (f64, f64) {
     let std_norm = Normal::new(0.0, 1.0).unwrap();
 
-    // Collect non-negligible mixture components (weight, mean, sd)
+    // Collect non-negligible mixture components (weight, mean, sd, df_resid)
     let mut point_mass_zero = 0.0;
-    let mut comps: Vec<(f64, f64, f64)> = Vec::new();
+    let mut comps: Vec<(f64, f64, f64, f64)> = Vec::new();
     for (i, m) in evaluated.iter().enumerate() {
         let w = post_probs[i];
         if w < 1e-14 {
@@ -552,10 +572,10 @@ fn bma_mixture_ci(
             if !included {
                 point_mass_zero += w;
             } else {
-                comps.push((w, m.cond_mean[col], 1e-12));
+                comps.push((w, m.cond_mean[col], 1e-12, m.df_resid));
             }
         } else {
-            comps.push((w, m.cond_mean[col], m.cond_sd[col]));
+            comps.push((w, m.cond_mean[col], m.cond_sd[col], m.df_resid));
         }
     }
 
@@ -564,11 +584,19 @@ fn bma_mixture_ci(
     }
 
     // Left-continuous & right-continuous CDF at x:
-    // F_left(x) includes point_mass_zero only if x > 0; F_right(x) includes it if x >= 0.
+    // uses Student-t(df_resid) for finite df (linear models, matching BAS::confint.coef.bas) or Normal.
     let cdf_cont = |x: f64| -> f64 {
         comps
             .iter()
-            .map(|&(w, mu, sd)| w * std_norm.cdf((x - mu) / sd))
+            .map(|&(w, mu, sd, df)| {
+                let z = (x - mu) / sd;
+                let p = if df.is_finite() && df > 0.0 {
+                    t_cdf(z, df)
+                } else {
+                    std_norm.cdf(z)
+                };
+                w * p
+            })
             .sum()
     };
 
@@ -608,6 +636,7 @@ fn bma_mixture_ci(
 }
 
 /// Generate all binary masks for exact enumeration (`2^p_free` models), fixing `include_always`.
+#[allow(dead_code)]
 pub(crate) fn enumerate_masks(p: usize, include_always: &[usize]) -> Vec<Vec<bool>> {
     let mut fixed = vec![false; p];
     for &idx in include_always {
@@ -628,4 +657,206 @@ pub(crate) fn enumerate_masks(p: usize, include_always: &[usize]) -> Vec<Vec<boo
         masks.push(mask);
     }
     masks
+}
+
+/// Partition `0..p` into mutually exclusive selection units (preserving order), determine fixed vs free
+/// units from `include_always` and optional `parents`, validate ranges, and enforce marginal heredity.
+pub(crate) struct TermSpace {
+    pub p: usize,
+    pub free_units: Vec<Vec<usize>>,
+    pub fixed_mask: Vec<bool>,
+    pub parents: Vec<Vec<usize>>,
+    /// Maps predictor index `0..p` -> unit index among `all_units` (optional use for unit counting).
+    pub col_to_free_unit: Vec<Option<usize>>,
+}
+
+impl TermSpace {
+    pub fn new(
+        p: usize,
+        include_always: &[usize],
+        groups: Option<&[Vec<usize>]>,
+        parents: Option<&[Vec<usize>]>,
+    ) -> Result<Self> {
+        let mut assigned = vec![false; p];
+        let mut all_units: Vec<Vec<usize>> = Vec::new();
+        if let Some(gs) = groups {
+            for g in gs {
+                if g.is_empty() {
+                    return Err(BfError::InvalidInput("Predictor group cannot be empty".into()));
+                }
+                let mut clean = Vec::with_capacity(g.len());
+                for &idx in g {
+                    if idx >= p {
+                        return Err(BfError::InvalidInput(format!(
+                            "Group predictor index {idx} out of range 0..{p}"
+                        )));
+                    }
+                    if assigned[idx] {
+                        return Err(BfError::InvalidInput(format!(
+                            "Predictor index {idx} appears in multiple groups"
+                        )));
+                    }
+                    assigned[idx] = true;
+                    clean.push(idx);
+                }
+                all_units.push(clean);
+            }
+        }
+        for j in 0..p {
+            if !assigned[j] {
+                all_units.push(vec![j]);
+            }
+        }
+
+        let clean_parents: Vec<Vec<usize>> = if let Some(ps) = parents {
+            if ps.len() != p {
+                return Err(BfError::InvalidInput(format!(
+                    "parents length {} does not match predictor count {}",
+                    ps.len(),
+                    p
+                )));
+            }
+            for (j, plist) in ps.iter().enumerate() {
+                for &pidx in plist {
+                    if pidx >= p || pidx == j {
+                        return Err(BfError::InvalidInput(format!(
+                            "Invalid parent index {pidx} for predictor {j}"
+                        )));
+                    }
+                }
+            }
+            ps.to_vec()
+        } else {
+            vec![Vec::new(); p]
+        };
+
+        let mut fixed_mask = vec![false; p];
+        for &idx in include_always {
+            if idx >= p {
+                return Err(BfError::InvalidInput(format!(
+                    "include_always index {idx} out of range 0..{p}"
+                )));
+            }
+            fixed_mask[idx] = true;
+        }
+        // Close fixed_mask under groups and transitive parents so fixed base is always valid.
+        loop {
+            let mut changed = false;
+            for u in &all_units {
+                if u.iter().any(|&j| fixed_mask[j]) {
+                    for &j in u {
+                        if !fixed_mask[j] {
+                            fixed_mask[j] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for j in 0..p {
+                if fixed_mask[j] {
+                    for &pa in &clean_parents[j] {
+                        if !fixed_mask[pa] {
+                            fixed_mask[pa] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let free_units: Vec<Vec<usize>> = all_units
+            .into_iter()
+            .filter(|u| !fixed_mask[u[0]])
+            .collect();
+        let mut col_to_free_unit = vec![None; p];
+        for (ui, u) in free_units.iter().enumerate() {
+            for &j in u {
+                col_to_free_unit[j] = Some(ui);
+            }
+        }
+
+        Ok(Self {
+            p,
+            free_units,
+            fixed_mask,
+            parents: clean_parents,
+            col_to_free_unit,
+        })
+    }
+
+    #[inline]
+    pub fn p_free(&self) -> usize {
+        self.free_units.len()
+    }
+
+    pub fn k_free(&self, mask: &[bool]) -> usize {
+        self.free_units
+            .iter()
+            .filter(|u| mask[u[0]])
+            .count()
+    }
+
+    #[inline]
+    pub fn is_hereditary(&self, mask: &[bool]) -> bool {
+        for j in 0..self.p {
+            if mask[j] {
+                for &pa in &self.parents[j] {
+                    if !mask[pa] {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn close_heredity(&self, mask: &mut [bool]) {
+        loop {
+            let mut changed = false;
+            for j in 0..self.p {
+                if mask[j] {
+                    for &pa in &self.parents[j] {
+                        if !mask[pa] {
+                            mask[pa] = true;
+                            changed = true;
+                        }
+                    }
+                    if let Some(ui) = self.col_to_free_unit[j] {
+                        for &sib in &self.free_units[ui] {
+                            if !mask[sib] {
+                                mask[sib] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    pub fn enumerate_valid_masks(&self) -> Vec<Vec<bool>> {
+        let nf = self.free_units.len();
+        let n_models = 1usize << nf;
+        let mut out = Vec::new();
+        for bits in 0..n_models {
+            let mut mask = self.fixed_mask.clone();
+            for (bit_pos, unit) in self.free_units.iter().enumerate() {
+                if (bits >> bit_pos) & 1 == 1 {
+                    for &col_idx in unit {
+                        mask[col_idx] = true;
+                    }
+                }
+            }
+            if self.is_hereditary(&mask) {
+                out.push(mask);
+            }
+        }
+        out
+    }
 }

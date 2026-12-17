@@ -17,7 +17,8 @@ use statrs::function::beta::ln_beta;
 use crate::correlation::pearson::pearson_r;
 use crate::error::{BfError, Result};
 use crate::math::special::{
-    gelman_rubin_rhat, kde_pdf_and_cdf, norm_cdf, norm_ppf, quantile_sorted,
+    gelman_rubin_rhat, kde_pdf_and_cdf, log_dnorm, log_norm_cdf, log_norm_ppf, log_norm_sf,
+    norm_cdf, norm_ppf, quantile_sorted,
 };
 use crate::ttest::Alternative;
 
@@ -275,24 +276,91 @@ pub fn spearman_bf(
     // Prior density at rho = 0: p_rho(0) = 2^(1 - 2a) / B(a, a)
     // Transformation d(rho)/d(rho_s) at 0 = pi / 3 -> p_{rho_s}(0) = (pi / 3) * 2^(1 - 2a) / B(a, a)
     let log_prior_0 = (PI / 3.0).ln() + (1.0 - 2.0 * a) * std::f64::consts::LN_2 - ln_beta(a, a);
+    let n_draws = all_draws.len() as f64;
+    let draw_mean = all_draws.iter().sum::<f64>() / n_draws;
+    let draw_var = all_draws
+        .iter()
+        .map(|&v| (v - draw_mean).powi(2))
+        .sum::<f64>()
+        / (n_draws - 1.0).max(1.0);
+    let draw_sd = draw_var.sqrt().max(1e-6);
+
     let (post_pdf_0, post_cdf_0) = kde_pdf_and_cdf(&all_draws, 0.0);
-    let log_bf10_two_sided = log_prior_0 - post_pdf_0.max(1e-300).ln();
+    let log_post_pdf_0 = if post_pdf_0 > 1e-30 {
+        post_pdf_0.ln()
+    } else {
+        log_dnorm(0.0, draw_mean, draw_sd)
+    };
+    let log_bf10_two_sided = log_prior_0 - log_post_pdf_0;
 
     let log_bf10 = match alternative {
         Alternative::TwoSided => log_bf10_two_sided,
         Alternative::Greater => {
-            log_bf10_two_sided + (1.0 - post_cdf_0).max(1e-300).ln() + std::f64::consts::LN_2
+            let gt_prop = (all_draws.iter().filter(|&&v| v > 0.0).count() as f64) / n_draws;
+            let log_post_pos = if gt_prop >= 1e-3 {
+                (1.0 - post_cdf_0).max(gt_prop).ln()
+            } else {
+                log_norm_sf(0.0, draw_mean, draw_sd)
+            };
+            log_bf10_two_sided + log_post_pos + std::f64::consts::LN_2
         }
         Alternative::Less => {
-            log_bf10_two_sided + post_cdf_0.max(1e-300).ln() + std::f64::consts::LN_2
+            let lt_prop = (all_draws.iter().filter(|&&v| v < 0.0).count() as f64) / n_draws;
+            let log_post_neg = if lt_prop >= 1e-3 {
+                post_cdf_0.max(lt_prop).ln()
+            } else {
+                log_norm_cdf(0.0, draw_mean, draw_sd)
+            };
+            log_bf10_two_sided + log_post_neg + std::f64::consts::LN_2
         }
     };
 
-    all_draws.sort_by(|a, b| a.total_cmp(b));
     let alpha = 0.5 * (1.0 - ci_level);
-    let post_median = quantile_sorted(&all_draws, 0.5);
-    let ci_lower = quantile_sorted(&all_draws, alpha);
-    let ci_upper = quantile_sorted(&all_draws, 1.0 - alpha);
+    let (post_median, ci_lower, ci_upper) = match alternative {
+        Alternative::TwoSided => {
+            all_draws.sort_by(|a, b| a.total_cmp(b));
+            (
+                quantile_sorted(&all_draws, 0.5),
+                quantile_sorted(&all_draws, alpha),
+                quantile_sorted(&all_draws, 1.0 - alpha),
+            )
+        }
+        Alternative::Greater => {
+            let mut filtered: Vec<f64> = all_draws.iter().copied().filter(|&v| v > 0.0).collect();
+            if filtered.len() >= 10 {
+                filtered.sort_by(|a, b| a.total_cmp(b));
+                (
+                    quantile_sorted(&filtered, 0.5),
+                    quantile_sorted(&filtered, alpha),
+                    quantile_sorted(&filtered, 1.0 - alpha),
+                )
+            } else {
+                let log_ra = log_norm_sf(0.0, draw_mean, draw_sd);
+                let q_gt = |q: f64| -> f64 {
+                    let lp_upper = (1.0 - q).ln() + log_ra;
+                    (2.0 * draw_mean - log_norm_ppf(lp_upper, draw_mean, draw_sd)).clamp(0.0, 1.0)
+                };
+                (q_gt(0.5), q_gt(alpha), q_gt(1.0 - alpha))
+            }
+        }
+        Alternative::Less => {
+            let mut filtered: Vec<f64> = all_draws.iter().copied().filter(|&v| v < 0.0).collect();
+            if filtered.len() >= 10 {
+                filtered.sort_by(|a, b| a.total_cmp(b));
+                (
+                    quantile_sorted(&filtered, 0.5),
+                    quantile_sorted(&filtered, alpha),
+                    quantile_sorted(&filtered, 1.0 - alpha),
+                )
+            } else {
+                let log_la = log_norm_cdf(0.0, draw_mean, draw_sd);
+                let q_lt = |q: f64| -> f64 {
+                    log_norm_ppf(q.ln() + log_la, draw_mean, draw_sd).clamp(-1.0, 0.0)
+                };
+                (q_lt(0.5), q_lt(alpha), q_lt(1.0 - alpha))
+            }
+        }
+    };
 
     Ok(SpearmanResult {
         stat,

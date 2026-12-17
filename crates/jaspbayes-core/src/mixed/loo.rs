@@ -137,19 +137,21 @@ fn psis_loo_single_obs(ll: &[f64]) -> (f64, f64) {
     let cutoff_idx = s - m - 1;
     let lw_cutoff = lw[order[cutoff_idx]];
 
-    // Tail exceedances on the exp scale: x_j = exp(lw_j - lw_cutoff) - 1 > 0
+    // Tail exceedances on the exp scale: x_j = exp(lw_j - lw_cutoff) - 1 >= 0
     let mut tail: Vec<f64> = Vec::with_capacity(m);
     for &idx in &order[(s - m)..s] {
         let diff = lw[idx] - lw_cutoff;
         let exc = diff.exp_m1();
-        if exc > 0.0 && exc.is_finite() {
+        if exc >= 0.0 && exc.is_finite() {
             tail.push(exc);
         }
     }
 
     let mut lw_smooth = lw.clone();
-    let k_hat = if tail.len() < 5 || (tail.last().unwrap() - tail[0]).abs() < 1e-12 {
-        0.0
+    let k_hat = if tail.len() < 5 {
+        f64::NAN
+    } else if (tail.last().unwrap() - tail[0]).abs() < 1e-12 {
+        f64::INFINITY
     } else {
         let (k, sigma) = gpdfit_zhang_stephens(&tail);
         if k.is_finite() && sigma.is_finite() && sigma > 0.0 {
@@ -243,7 +245,7 @@ fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
         if !valid {
             continue;
         }
-        let k_b = -sum_log / nf;
+        let k_b = sum_log / nf;
         if b.abs() < 1e-15 || k_b.abs() < 1e-15 {
             continue;
         }
@@ -275,7 +277,7 @@ fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
         .sum::<f64>()
         / w_sum;
 
-    let mut k_hat = -x_sorted
+    let mut k_hat = x_sorted
         .iter()
         .map(|&xi| (1.0 - b_hat * xi).max(1e-300).ln())
         .sum::<f64>()

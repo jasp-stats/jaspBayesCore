@@ -365,3 +365,227 @@ fn golden_informed_frequencies_and_loglinear() {
     assert_eq!(ct_ext.cramers_v_draws.len(), 4000);
     assert!(ct_ext.base.bf10 > 1.69);
 }
+
+#[test]
+fn golden_phase2_audit_14_fixes() {
+    // 1. BinomialTestBayesian log-space one-sided BF + truncated CI on extreme opposing data (n=1500, n=100)
+    let bin_opp = binomial_bf(1400, 1500, 0.5, 1.0, 1.0, Alternative::Less, 0.95).unwrap();
+    // Exact log_p_post = -676.0639 (underflows linear Beta CDF), exact log BF_{-0} = -7.1710066
+    assert!(
+        bin_opp.log_bf10.is_finite() && (bin_opp.log_bf10 - (-7.1710066)).abs() < 1e-4,
+        "got log_bf10={}",
+        bin_opp.log_bf10
+    );
+    assert!(bin_opp.ci_lower > 0.0 && bin_opp.ci_upper <= 0.5);
+    assert!(bin_opp.ci_upper < 0.5 && (bin_opp.ci_upper - bin_opp.ci_lower) > 1e-6);
+
+    let bin_100 = binomial_bf(80, 100, 0.5, 1.0, 1.0, Alternative::Less, 0.95).unwrap();
+    assert!(bin_100.ci_lower < bin_100.ci_upper && bin_100.ci_upper <= 0.5);
+
+    // 2. ABTestBayesian n2=0 acceptance & log-space opposing one-sided BF-0
+    let ab_n0 = ab_test_bf(2, 5, 0, 0, &AbTestPrior::default(), 0.95).unwrap();
+    assert!(
+        (ab_n0.log_bf10 - (-0.0555076533)).abs() < 1e-6,
+        "got {}",
+        ab_n0.log_bf10
+    );
+    let ab_10 = ab_test_bf(1, 1, 0, 0, &AbTestPrior::default(), 0.95).unwrap();
+    assert!(ab_10.log_bf10.abs() < 1e-8);
+    let ab_00 = ab_test_bf(0, 0, 0, 0, &AbTestPrior::default(), 0.95).unwrap();
+    assert!(ab_00.log_bf10.abs() < 1e-8);
+    let ab_opp_r = ab_test_bf(10, 1000, 990, 1000, &AbTestPrior::default(), 0.95).unwrap();
+    // Exact 2D numerical integral = -6.42072058 (R abtest::ab_test MC bridge gives -6.419 +/- 0.003)
+    assert!(
+        (ab_opp_r.log_bf_minus_0 - (-6.42072058)).abs() < 1e-5,
+        "got {}",
+        ab_opp_r.log_bf_minus_0
+    );
+    let ab_opp = ab_test_bf(0, 300, 290, 300, &AbTestPrior::default(), 0.95).unwrap();
+    assert!(
+        (ab_opp.log_bf_minus_0 - (-5.204343)).abs() < 1e-4,
+        "Got {}",
+        ab_opp.log_bf_minus_0
+    );
+
+    // 3. ContingencyTablesBayesian 2x2 Yates Cramer's V
+    let ct_yates = contingency_table_bf_ext(
+        &[30, 20, 25, 25],
+        2,
+        2,
+        ContingencySampling::Poisson,
+        1.0,
+        4000,
+        0.95,
+        Alternative::TwoSided,
+        false,
+        42,
+    )
+    .unwrap();
+    let cv = ct_yates.base.cramers_v.as_ref().unwrap();
+    assert!(cv.median < 0.12 && cv.median >= 0.0);
+
+    // 4. RegressionLogLinearBayesian SWIP & post-burn-in & Death Penalty multi-model mixing
+    // Death Penalty: Victim's Race (2) x Defendant's Race (2) x Death Penalty (2)
+    let dp_counts = [53.0, 414.0, 11.0, 37.0, 0.0, 16.0, 4.0, 139.0];
+    let dp_ll = loglinear_bf(
+        &dp_counts,
+        &[2, 2, 2],
+        &[
+            vec![0, 0, 0, 0, 1, 1, 1, 1],
+            vec![0, 0, 1, 1, 0, 0, 1, 1],
+            vec![0, 1, 0, 1, 0, 1, 0, 1],
+        ],
+        &[
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![0, 1],
+            vec![0, 2],
+            vec![1, 2],
+            vec![0, 1, 2],
+        ],
+        LogLinearPrior::Sbh,
+        -1.0,
+        0.0,
+        2000,
+        400,
+        0.5,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert!(dp_ll.accept_rate_rj > 0.01, "RJMCMC frozen: {}", dp_ll.accept_rate_rj);
+    assert!(dp_ll.total_models_visited >= 2);
+    // Exact small n_samples without clamping to 100
+    let small_ll = loglinear_bf(
+        &[29.0, 21.0, 21.0, 29.0],
+        &[2, 2],
+        &[vec![0, 0, 1, 1], vec![0, 1, 0, 1]],
+        &[vec![0], vec![1], vec![0, 1]],
+        LogLinearPrior::Sbh,
+        -1.0,
+        0.0,
+        30,
+        5,
+        0.5,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert_eq!(small_ll.n_draws_kept, 25);
+
+    // 5. InformedMultinomialTestBayesian rejects overlapping levels across '&' clauses
+    let overlap_err = informed_multinomial_bf(
+        &[10, 20, 30],
+        &[1.0, 1.0, 1.0],
+        &["1".into(), "2".into(), "3".into()],
+        "1 < 3 & 2 < 3",
+        500,
+        100,
+        500,
+        0.95,
+        42,
+    );
+    assert!(overlap_err.is_err());
+
+    // 6. Spearman one-sided filters constrained support cleanly even when rho_s < 0
+    let sx: Vec<f64> = (0..25).map(|i| i as f64).collect();
+    let sy: Vec<f64> = (0..25).map(|i| (24 - i) as f64).collect();
+    let sp_gt = spearman_bf(&sx, &sy, 1.0, Alternative::Greater, 500, 4, 0.95, 42).unwrap();
+    assert!(sp_gt.post_median >= 0.0 && sp_gt.ci_lower >= 0.0 && sp_gt.ci_upper > sp_gt.ci_lower);
+
+    // 7. bas_lm & bas_glm_logistic weights, groups, parents, Student-t CI
+    let y_lin = vec![1.0, 2.1, 2.9, 4.2, 5.1, 6.0, 7.2, 7.9, 9.1, 10.0];
+    let x1 = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+    let x2 = vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let x12: Vec<f64> = x1.iter().zip(&x2).map(|(a, b)| a * b).collect();
+    let ws = vec![1.0, 2.0, 1.5, 1.0, 2.5, 1.0, 2.0, 1.5, 1.0, 2.0];
+    let bas_w = bas_lm(
+        &y_lin,
+        &[x1.clone(), x2.clone(), x12.clone()],
+        &["x1".into(), "x2".into(), "x1:x2".into()],
+        &BasLinearConfig {
+            weights: Some(ws),
+            parents: Some(vec![vec![], vec![], vec![0, 1]]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Hereditary valid models: Null, {x1}, {x2}, {x1, x2}, {x1, x2, x1:x2} = 5 models
+    assert_eq!(bas_w.n_models_evaluated, 5);
+
+    let y_b = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0];
+    let bg_res = bas_glm_logistic(
+        &y_b,
+        &[x1, x2, x12],
+        &["x1".into(), "f1".into(), "f2".into()],
+        &BasLogisticConfig {
+            weights: Some(vec![1.0; 10]),
+            groups: Some(vec![vec![0], vec![1, 2]]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Grouped {x1} + {f1,f2} -> 4 models instead of 8
+    assert_eq!(bg_res.n_models_evaluated, 4);
+
+    // 8. Informed t-test one-sided under extreme opposing t=-100 / t=-1000 & sequential zero-variance prefix
+    let t_neg100 = informed_ttest_bf_from_stat(
+        -100.0,
+        20,
+        None,
+        EffectSizePrior::InformedT {
+            location: 0.0,
+            scale: 0.7071,
+            df: 1.0,
+        },
+        Alternative::Greater,
+    )
+    .unwrap();
+    assert!(
+        t_neg100.bf10.is_finite() && (t_neg100.bf10 - 0.0441088).abs() < 5e-4,
+        "Expected exact 0.04411 BF_+0 for t=-100 Greater, got {}",
+        t_neg100.bf10
+    );
+    let t_neg1000 = informed_ttest_bf_from_stat(
+        -1000.0,
+        20,
+        None,
+        EffectSizePrior::DefaultCauchy {
+            rscale: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        Alternative::Greater,
+    )
+    .unwrap();
+    assert!(
+        t_neg1000.bf10.is_finite() && (t_neg1000.bf10 - 0.0440717).abs() < 5e-4,
+        "Expected exact 0.04407 BF_+0 for t=-1000 Greater, got {}",
+        t_neg1000.bf10
+    );
+    let curve_neg100 = informed_posterior_curve(
+        -100.0,
+        20,
+        None,
+        EffectSizePrior::InformedT {
+            location: 0.0,
+            scale: 0.7071,
+            df: 1.0,
+        },
+        Alternative::Greater,
+        0.95,
+        100,
+    )
+    .unwrap();
+    assert!(curve_neg100.posterior_at_zero > 0.1 && curve_neg100.ci_upper > curve_neg100.ci_lower);
+
+    let seq = sequential_one_sample(
+        &[5.0, 5.0, 6.0, 4.0, 7.0],
+        0.0,
+        EffectSizePrior::DefaultCauchy {
+            rscale: std::f64::consts::FRAC_1_SQRT_2,
+        },
+        Alternative::TwoSided,
+    )
+    .unwrap();
+    assert_eq!(seq[0], (2, 0.0));
+}

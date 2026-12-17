@@ -16,7 +16,7 @@ use statrs::function::gamma::ln_gamma;
 use crate::error::{BfError, Result};
 use crate::math::quad::quad_finite;
 use crate::regression::{
-    assemble_bma, enumerate_masks, BasLinearConfig, BasLinearPrior, BasLinearResult, EvaluatedModel,
+    assemble_bma, BasLinearConfig, BasLinearPrior, BasLinearResult, EvaluatedModel, TermSpace,
 };
 
 /// Fast Newton-centered trapezoidal integration of `∫ exp(log_h(tau)) dtau` and
@@ -90,9 +90,10 @@ where
     (peak + i0.ln(), (sum1 / sum0).clamp(0.0, 1.0))
 }
 
-/// Precomputed centered sufficient statistics for `bas_lm`.
+/// Precomputed centered (optionally weighted) sufficient statistics for `bas_lm`.
 struct LinearSuffStats {
     n: usize,
+    sum_w: f64,
     p: usize,
     y_mean: f64,
     sst: f64,
@@ -101,7 +102,7 @@ struct LinearSuffStats {
 }
 
 impl LinearSuffStats {
-    fn from_data(y: &[f64], x_cols: &[Vec<f64>]) -> Result<Self> {
+    fn from_data(y: &[f64], x_cols: &[Vec<f64>], weights: Option<&[f64]>) -> Result<Self> {
         let n = y.len();
         let p = x_cols.len();
         if n < 3 {
@@ -131,10 +132,33 @@ impl LinearSuffStats {
             ));
         }
 
-        let nf = n as f64;
-        let y_mean = y.iter().sum::<f64>() / nf;
+        let w_buf: Vec<f64>;
+        let w: &[f64] = match weights {
+            Some(ws) => {
+                if ws.len() != n {
+                    return Err(BfError::InvalidInput(format!(
+                        "weights length {} does not match observation count {}",
+                        ws.len(),
+                        n
+                    )));
+                }
+                if ws.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                    return Err(BfError::InvalidInput(
+                        "bas_lm weights must be finite and strictly positive".into(),
+                    ));
+                }
+                ws
+            }
+            None => {
+                w_buf = vec![1.0; n];
+                &w_buf
+            }
+        };
+
+        let sum_w: f64 = w.iter().sum();
+        let y_mean = y.iter().zip(w).map(|(&yi, &wi)| wi * yi).sum::<f64>() / sum_w;
         let yc: Vec<f64> = y.iter().map(|&v| v - y_mean).collect();
-        let sst: f64 = yc.iter().map(|&v| v * v).sum();
+        let sst: f64 = yc.iter().zip(w).map(|(&v, &wi)| wi * v * v).sum();
         if sst <= 0.0 {
             return Err(BfError::InvalidInput("response y has zero variance".into()));
         }
@@ -142,7 +166,7 @@ impl LinearSuffStats {
         let xc: Vec<Vec<f64>> = x_cols
             .iter()
             .map(|col| {
-                let m = col.iter().sum::<f64>() / nf;
+                let m = col.iter().zip(w).map(|(&xi, &wi)| wi * xi).sum::<f64>() / sum_w;
                 col.iter().map(|&v| v - m).collect()
             })
             .collect();
@@ -152,13 +176,13 @@ impl LinearSuffStats {
         for j in 0..p {
             let mut sy = 0.0;
             for i in 0..n {
-                sy += xc[j][i] * yc[i];
+                sy += w[i] * xc[j][i] * yc[i];
             }
             xty[j] = sy;
             for k in j..p {
                 let mut s = 0.0;
                 for i in 0..n {
-                    s += xc[j][i] * xc[k][i];
+                    s += w[i] * xc[j][i] * xc[k][i];
                 }
                 xtx[(j, k)] = s;
                 xtx[(k, j)] = s;
@@ -167,6 +191,7 @@ impl LinearSuffStats {
 
         Ok(Self {
             n,
+            sum_w,
             p,
             y_mean,
             sst,
@@ -428,8 +453,7 @@ fn solve_positive_quadratic(a: f64, b: f64, c: f64) -> Option<f64> {
 fn evaluate_linear_model(
     suff: &LinearSuffStats,
     mask: &[bool],
-    p_free: usize,
-    n_always: usize,
+    space: &TermSpace,
     config: &BasLinearConfig,
 ) -> EvaluatedModel {
     let predictors: Vec<usize> = mask
@@ -438,7 +462,8 @@ fn evaluate_linear_model(
         .filter_map(|(j, &inc)| if inc { Some(j) } else { None })
         .collect();
     let k = predictors.len();
-    let k_free = k.saturating_sub(n_always);
+    let k_free = space.k_free(mask);
+    let p_free = space.p_free();
     let log_prior_raw = config.model_prior.log_prior(k_free, p_free);
 
     let mut cond_mean = vec![0.0; suff.p + 1];
@@ -446,8 +471,9 @@ fn evaluate_linear_model(
     cond_mean[0] = suff.y_mean;
 
     if k == 0 {
-        let s2 = suff.sst / (suff.n as f64 - 1.0);
-        cond_sd[0] = (s2 / suff.n as f64).sqrt();
+        let df0 = suff.n as f64 - 1.0;
+        let s2 = suff.sst / df0;
+        cond_sd[0] = (s2 / suff.sum_w).sqrt();
         let (log_marg, shrinkage) =
             linear_log_marg_and_shrinkage(suff.n, 0, 0.0, suff.sst, config.prior);
         return EvaluatedModel {
@@ -457,6 +483,7 @@ fn evaluate_linear_model(
             log_prior_raw,
             fit_stat: 0.0,
             shrinkage,
+            df_resid: df0,
             cond_mean,
             cond_sd,
         };
@@ -470,6 +497,7 @@ fn evaluate_linear_model(
             log_prior_raw,
             fit_stat: 1.0,
             shrinkage: 0.0,
+            df_resid: 0.0,
             cond_mean,
             cond_sd,
         };
@@ -519,7 +547,7 @@ fn evaluate_linear_model(
     let rss = (suff.sst - ss_reg).max(0.0);
     let df_resid = (suff.n - k - 1) as f64;
     let s2 = rss / df_resid;
-    cond_sd[0] = (s2 / suff.n as f64).sqrt();
+    cond_sd[0] = (s2 / suff.sum_w).sqrt();
 
     let (log_marg, shrinkage) =
         linear_log_marg_and_shrinkage(suff.n, k, r2, suff.sst, config.prior);
@@ -543,6 +571,7 @@ fn evaluate_linear_model(
         log_prior_raw,
         fit_stat: r2,
         shrinkage,
+        df_resid,
         cond_mean,
         cond_sd,
     }
@@ -566,30 +595,23 @@ pub fn bas_lm(
             p
         )));
     }
-    let suff = LinearSuffStats::from_data(y, x_cols)?;
-
-    let mut fixed = vec![false; p];
-    for &idx in &config.include_always {
-        if idx >= p {
-            return Err(BfError::InvalidInput(format!(
-                "include_always index {} out of range 0..{}",
-                idx, p
-            )));
-        }
-        fixed[idx] = true;
-    }
-    let free_indices: Vec<usize> = (0..p).filter(|&j| !fixed[j]).collect();
-    let p_free = free_indices.len();
-    let n_always = p - p_free;
-    let mut null_predictors: Vec<usize> = (0..p).filter(|&j| fixed[j]).collect();
+    let suff = LinearSuffStats::from_data(y, x_cols, config.weights.as_deref())?;
+    let space = TermSpace::new(
+        p,
+        &config.include_always,
+        config.groups.as_deref(),
+        config.parents.as_deref(),
+    )?;
+    let p_free = space.p_free();
+    let mut null_predictors: Vec<usize> = (0..p).filter(|&j| space.fixed_mask[j]).collect();
     null_predictors.sort_unstable();
 
     let exact = p_free <= config.exact_max_p;
     let evaluated: Vec<EvaluatedModel> = if exact {
-        let masks = enumerate_masks(p, &config.include_always);
+        let masks = space.enumerate_valid_masks();
         masks
             .par_iter()
-            .map(|mask| evaluate_linear_model(&suff, mask, p_free, n_always, config))
+            .map(|mask| evaluate_linear_model(&suff, mask, &space, config))
             .collect()
     } else {
         let chains = config.mcmc_chains.max(1);
@@ -602,15 +624,18 @@ pub fn bas_lm(
                         .seed
                         .wrapping_add((c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let mut current = fixed.clone();
+                let mut current = space.fixed_mask.clone();
                 if c > 0 {
-                    for &j in &free_indices {
+                    for unit in &space.free_units {
                         if rng.gen_bool(0.3) {
-                            current[j] = true;
+                            for &col_idx in unit {
+                                current[col_idx] = true;
+                            }
                         }
                     }
+                    space.close_heredity(&mut current);
                 }
-                let mut cur_eval = evaluate_linear_model(&suff, &current, p_free, n_always, config);
+                let mut cur_eval = evaluate_linear_model(&suff, &current, &space, config);
                 let mut cur_score = cur_eval.log_marg + cur_eval.log_prior_raw;
                 let mut visited = HashSet::new();
                 visited.insert(current.clone());
@@ -618,24 +643,39 @@ pub fn bas_lm(
                 for _ in 0..iters {
                     let mut prop = current.clone();
                     if rng.gen_bool(0.75) || p_free < 2 {
-                        let idx = free_indices[rng.gen_range(0..p_free)];
-                        prop[idx] = !prop[idx];
+                        let ui = rng.gen_range(0..p_free);
+                        let target_on = !prop[space.free_units[ui][0]];
+                        for &col_idx in &space.free_units[ui] {
+                            prop[col_idx] = target_on;
+                        }
                     } else {
-                        let inc: Vec<usize> =
-                            free_indices.iter().copied().filter(|&j| prop[j]).collect();
-                        let exc: Vec<usize> =
-                            free_indices.iter().copied().filter(|&j| !prop[j]).collect();
+                        let inc: Vec<usize> = (0..p_free)
+                            .filter(|&ui| prop[space.free_units[ui][0]])
+                            .collect();
+                        let exc: Vec<usize> = (0..p_free)
+                            .filter(|&ui| !prop[space.free_units[ui][0]])
+                            .collect();
                         if !inc.is_empty() && !exc.is_empty() {
                             let i1 = inc[rng.gen_range(0..inc.len())];
                             let i2 = exc[rng.gen_range(0..exc.len())];
-                            prop[i1] = false;
-                            prop[i2] = true;
+                            for &col_idx in &space.free_units[i1] {
+                                prop[col_idx] = false;
+                            }
+                            for &col_idx in &space.free_units[i2] {
+                                prop[col_idx] = true;
+                            }
                         } else {
-                            let idx = free_indices[rng.gen_range(0..p_free)];
-                            prop[idx] = !prop[idx];
+                            let ui = rng.gen_range(0..p_free);
+                            let target_on = !prop[space.free_units[ui][0]];
+                            for &col_idx in &space.free_units[ui] {
+                                prop[col_idx] = target_on;
+                            }
                         }
                     }
-                    let prop_eval = evaluate_linear_model(&suff, &prop, p_free, n_always, config);
+                    if !space.is_hereditary(&prop) {
+                        continue;
+                    }
+                    let prop_eval = evaluate_linear_model(&suff, &prop, &space, config);
                     let prop_score = prop_eval.log_marg + prop_eval.log_prior_raw;
                     visited.insert(prop.clone());
                     let log_acc = prop_score - cur_score;
@@ -651,7 +691,7 @@ pub fn bas_lm(
             .collect();
 
         let mut unique: HashSet<Vec<bool>> = HashSet::new();
-        unique.insert(fixed.clone());
+        unique.insert(space.fixed_mask.clone());
         for cm in chain_masks {
             for m in cm {
                 unique.insert(m);
@@ -660,7 +700,7 @@ pub fn bas_lm(
         let masks: Vec<Vec<bool>> = unique.into_iter().collect();
         masks
             .par_iter()
-            .map(|mask| evaluate_linear_model(&suff, mask, p_free, n_always, config))
+            .map(|mask| evaluate_linear_model(&suff, mask, &space, config))
             .collect()
     };
 

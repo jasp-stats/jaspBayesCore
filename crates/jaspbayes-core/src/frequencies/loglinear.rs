@@ -76,6 +76,7 @@ pub struct LogLinearSubmodelParam {
 pub struct LogLinearSubmodelResult {
     pub rank: usize,
     pub term_indices: Vec<usize>,
+    pub n_draws: usize,
     pub post_prob: f64,
     pub bayesian_p_value: f64,
     pub params: Vec<LogLinearSubmodelParam>,
@@ -563,8 +564,11 @@ pub fn loglinear_bf(
             "At least one term is required for loglinear_bf".into(),
         ));
     }
-    let total_iters = n_samples.max(100);
-    let burnin = n_burnin.min(total_iters / 2);
+    if n_samples == 0 {
+        return Err(BfError::InvalidInput("n_samples must be >= 1".into()));
+    }
+    let total_iters = n_samples;
+    let burnin = n_burnin.min(total_iters.saturating_sub(1));
 
     // Ensure canonical sorted factor indices per term
     let norm_terms: Vec<Vec<usize>> = terms
@@ -667,7 +671,7 @@ pub fn loglinear_bf(
                 let xwx_inv_xw = xwx_chol.solve(&xw);
                 let ds = diff_cols.len();
                 let sw = DMatrix::from_fn(ds, n, |r, c| s_mat[(c, r)] * w_hat[c]);
-                let swip = &sw - (s_mat.transpose() * small_x) * &xwx_inv_xw;
+                let swip = &sw - (&sw * small_x) * &xwx_inv_xw;
                 let sig1_prec = &swip * &s_mat;
                 let mu1_rhs = &swip * &eta_hat;
                 if let Some(sig1_chol) = sig1_prec.clone().cholesky() {
@@ -770,20 +774,24 @@ pub fn loglinear_bf(
         beta_history.push(full_b);
     }
 
-    // Model probabilities across full chain (matches conting::mod_probs default n.burnin = 0)
+    // Burned-in draws for model probabilities, parameter summaries, and submodel checks (PR #367)
+    let kept_models = &model_history[burnin..];
+    let kept_betas = &beta_history[burnin..];
+    let n_kept = kept_betas.len();
+    let n_kept_f = n_kept.max(1) as f64;
+
     let mut counts_map: BTreeMap<Vec<bool>, usize> = BTreeMap::new();
-    for m in &model_history {
+    for m in kept_models {
         *counts_map.entry(m.clone()).or_insert(0) += 1;
     }
     let mut mod_entries: Vec<(Vec<bool>, usize)> = counts_map.into_iter().collect();
     mod_entries.sort_by(|a, b| b.1.cmp(&a.1));
 
-    let n_all = model_history.len() as f64;
-    let max_prob = (mod_entries[0].1 as f64) / n_all;
+    let max_prob = (mod_entries[0].1 as f64) / n_kept_f;
     let models: Vec<LogLinearModelRow> = mod_entries
         .iter()
         .map(|(mask, cnt)| {
-            let p = (*cnt as f64) / n_all;
+            let p = (*cnt as f64) / n_kept_f;
             let term_indices = mask
                 .iter()
                 .enumerate()
@@ -796,11 +804,6 @@ pub fn loglinear_bf(
             }
         })
         .collect();
-
-    // Burned-in draws for parameter summaries and submodel posterior predictive checks
-    let kept_models = &model_history[burnin..];
-    let kept_betas = &beta_history[burnin..];
-    let n_kept = kept_betas.len();
 
     let mut summaries = Vec::with_capacity(p_tot);
     for col in 0..p_tot {
@@ -888,9 +891,11 @@ pub fn loglinear_bf(
             .enumerate()
             .filter_map(|(i, &on)| if on { Some(i) } else { None })
             .collect();
+        let n_sub_draws = draw_indices.len();
         submodels.push(LogLinearSubmodelResult {
             rank: rank_i + 1,
             term_indices,
+            n_draws: n_sub_draws,
             post_prob: sub_prob,
             bayesian_p_value: bayesian_p,
             params,

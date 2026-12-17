@@ -464,3 +464,163 @@ fn bglmm_all_seven_non_gaussian_families_fit_and_recover_direction() {
         run_case(Family::Beta, Link::Logit, y, None, true);
     }
 }
+
+#[test]
+fn mixed_audit_fixes_loo_stanova_emmeans_and_gaussian_link_prior() {
+    // 1. PSIS-LOO Pareto-k sign fix & outlier detection (exact Pareto tail with k = 1.2)
+    let s = 500usize;
+    let mut log_lik = Vec::with_capacity(s);
+    for d in 0..s {
+        let ll_good = -1.0 - 0.05 * ((d % 7) as f64);
+        let u = ((d as f64) + 0.5) / (s as f64);
+        let ll_heavy = -1.2 * (1.0 / (1.0 - u)).ln();
+        log_lik.push(vec![ll_good, ll_heavy]);
+    }
+    let stats = jaspbayes_core::mixed::loo::compute_waic_and_loo(&log_lik);
+    assert!(
+        stats.pareto_k[1].is_finite() && stats.pareto_k[1] > 0.7,
+        "expected outlier Pareto k > 0.7, got {}",
+        stats.pareto_k[1]
+    );
+    assert!(stats.n_bad_loo >= 1, "expected n_bad_loo >= 1");
+
+    // 2. Gaussian(Log) default prior on intercept uses (0.0, 2.5 * y_sd)
+    let y_pos: Vec<f64> = (0..24).map(|i| 2.0 + 0.3 * (i as f64)).collect();
+    let x1_v: Vec<f64> = (0..24).map(|i| ((i as f64) - 11.5) * 0.2).collect();
+    let subj_v: Vec<String> = (0..24).map(|i| format!("S{}", i % 6)).collect();
+    let mut dt_log = DataTable::new(y_pos).unwrap();
+    dt_log.add_factor("subj", &subj_v, FactorKind::Random).unwrap();
+    dt_log.add_continuous("x1", x1_v).unwrap();
+    let cfg_log = MixedConfig {
+        family: Family::Gaussian,
+        link: Link::Log,
+        include_intercept: true,
+        fixed_terms: vec![Term::main("x1")],
+        random_effects: vec![RandomEffectSpec {
+            group_var: "subj".into(),
+            include_intercept: true,
+            slope_terms: vec![],
+            correlated: true,
+        }],
+        ..Default::default()
+    };
+    let compiled_log = CompiledMixedModel::compile(&dt_log, &cfg_log).unwrap();
+    assert_eq!(compiled_log.priors.intercept_loc, 0.0);
+    assert!(
+        (compiled_log.priors.intercept_scale - 2.5 * compiled_log.y_sd).abs() < 1e-10,
+        "intercept_scale={} vs 2.5*y_sd={}",
+        compiled_log.priors.intercept_scale,
+        2.5 * compiled_log.y_sd
+    );
+
+    // 3. expand.grid first-predictor-fastest ordering + stanova interaction tables
+    let mut rng = ChaCha8Rng::seed_from_u64(314);
+    let noise = Normal::new(0.0, 0.5).unwrap();
+    let n_obs = 48usize;
+    let mut y = Vec::with_capacity(n_obs);
+    let mut subj = Vec::with_capacity(n_obs);
+    let mut f1 = Vec::with_capacity(n_obs);
+    let mut f2 = Vec::with_capacity(n_obs);
+    let mut x1 = Vec::with_capacity(n_obs);
+    let mut x2 = Vec::with_capacity(n_obs);
+    for i in 0..n_obs {
+        let s_id = format!("S{:02}", i % 8);
+        let a_lvl = if i % 2 == 0 { "A" } else { "B" };
+        let x_lvl = if (i / 2) % 2 == 0 { "X" } else { "Y" };
+        let xv1 = ((i as f64) % 12.0 - 5.5) * 0.3;
+        let xv2 = (((i * 5) % 11) as f64 - 5.0) * 0.25;
+        let yv = 3.0
+            + if a_lvl == "B" { 0.8 } else { -0.8 }
+            + if x_lvl == "Y" { 0.4 } else { -0.4 }
+            + 0.7 * xv1
+            + 0.3 * xv2
+            + noise.sample(&mut rng);
+        y.push(yv);
+        subj.push(s_id);
+        f1.push(a_lvl.to_string());
+        f2.push(x_lvl.to_string());
+        x1.push(xv1);
+        x2.push(xv2);
+    }
+    let mut dt = DataTable::new(y).unwrap();
+    dt.add_factor("subj", &subj, FactorKind::Random).unwrap();
+    dt.add_factor("f1", &f1, FactorKind::Fixed).unwrap();
+    dt.add_factor("f2", &f2, FactorKind::Fixed).unwrap();
+    dt.add_continuous("x1", x1).unwrap();
+    dt.add_continuous("x2", x2).unwrap();
+
+    let cfg = MixedConfig {
+        family: Family::Gaussian,
+        link: Link::Identity,
+        include_intercept: true,
+        fixed_terms: vec![
+            Term::main("f1"),
+            Term::main("f2"),
+            Term::main("x1"),
+            Term::main("x2"),
+            Term::new(vec!["f1".into(), "f2".into()]),
+            Term::new(vec!["f1".into(), "x1".into()]),
+            Term::new(vec!["x1".into(), "x2".into()]),
+        ],
+        random_effects: vec![RandomEffectSpec {
+            group_var: "subj".into(),
+            include_intercept: true,
+            slope_terms: vec![],
+            correlated: true,
+        }],
+        chains: 2,
+        iter: 300,
+        warmup: 150,
+        seed: 77,
+        ..Default::default()
+    };
+    let fit = fit_blmm(&dt, cfg).expect("BLMM interaction grid fit failed");
+
+    // R expand.grid: first predictor ('f1') varies fastest
+    let emm = fit
+        .emmeans(&["f1".into(), "f2".into()], 1.0, false, 0.95)
+        .unwrap();
+    let pairs: Vec<(String, String)> = emm
+        .rows
+        .iter()
+        .map(|r| (r.cell["f1"].clone(), r.cell["f2"].clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("A".to_string(), "X".to_string()),
+            ("B".to_string(), "X".to_string()),
+            ("A".to_string(), "Y".to_string()),
+            ("B".to_string(), "Y".to_string()),
+        ]
+    );
+
+    // f1:x1 stanova_deviations uses un-subtracted conditional slopes matching stanova_marginal_means
+    let fx_dev = fit
+        .stanova_deviations
+        .iter()
+        .find(|t| t.term == "f1:x1")
+        .expect("f1:x1 deviation table missing");
+    let fx_mm = fit
+        .stanova_marginal_means
+        .iter()
+        .find(|t| t.term == "f1:x1")
+        .expect("f1:x1 marginal_means table missing");
+    assert_eq!(fx_dev.rows.len(), 2);
+    for (d_row, m_row) in fx_dev.rows.iter().zip(&fx_mm.rows) {
+        assert!(
+            (d_row.mean - m_row.mean).abs() < 1e-12,
+            "f1:x1 slope subtracted unexpectedly: {} vs {}",
+            d_row.mean,
+            m_row.mean
+        );
+    }
+
+    // x1:x2 produces 3-level simple slopes (M-SD / M / M+SD)
+    let cc_dev = fit
+        .stanova_deviations
+        .iter()
+        .find(|t| t.term == "x1:x2")
+        .expect("x1:x2 table missing");
+    assert_eq!(cc_dev.rows.len(), 3, "expected 3 simple slopes, got {}", cc_dev.rows.len());
+}

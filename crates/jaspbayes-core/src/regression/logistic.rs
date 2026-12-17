@@ -15,8 +15,7 @@ use rayon::prelude::*;
 use crate::error::{BfError, Result};
 use crate::math::quad::quad_finite;
 use crate::regression::{
-    assemble_bma, enumerate_masks, BasLogisticConfig, BasLogisticPrior, BasLogisticResult,
-    EvaluatedModel,
+    assemble_bma, BasLogisticConfig, BasLogisticPrior, BasLogisticResult, EvaluatedModel, TermSpace,
 };
 
 struct LogisticFit {
@@ -28,20 +27,39 @@ struct LogisticFit {
     converged: bool,
 }
 
-/// Damped IRLS / Newton-Raphson solver for logistic regression `logit(p) = X * beta`.
+/// Damped IRLS / Newton-Raphson solver for (optionally weighted) logistic regression `logit(p) = X * beta`.
 /// Column 0 of design matrix is always the intercept `1.0`.
-fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> LogisticFit {
+fn fit_logistic_irls(
+    y: &[f64],
+    x_cols: &[Vec<f64>],
+    predictors: &[usize],
+    weights: Option<&[f64]>,
+) -> LogisticFit {
     let n = y.len();
     let k = predictors.len();
     let d = k + 1;
 
-    let y_mean = (y.iter().sum::<f64>() / n as f64).clamp(1e-6, 1.0 - 1e-6);
+    let (sum_w, sum_wy) = match weights {
+        Some(ws) => {
+            let sw: f64 = ws.iter().sum();
+            let swy: f64 = y.iter().zip(ws).map(|(&yi, &wi)| wi * yi).sum();
+            (sw.max(1e-12), swy)
+        }
+        None => (n as f64, y.iter().sum::<f64>()),
+    };
+    let obs_w = |i: usize| -> f64 { weights.map_or(1.0, |ws| ws[i]) };
+
+    let y_mean = (sum_wy / sum_w).clamp(1e-6, 1.0 - 1e-6);
     let mut beta = DVector::zeros(d);
     beta[0] = (y_mean / (1.0 - y_mean)).ln();
 
     let eval_deviance = |b: &DVector<f64>| -> f64 {
         let mut dev = 0.0;
         for i in 0..n {
+            let wi = obs_w(i);
+            if wi <= 0.0 {
+                continue;
+            }
             let mut eta = b[0];
             for (r, &jr) in predictors.iter().enumerate() {
                 eta += b[r + 1] * x_cols[jr][i];
@@ -51,7 +69,7 @@ fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> Lo
             } else {
                 eta.exp().ln_1p()
             };
-            dev += 2.0 * (log1p_exp - y[i] * eta);
+            dev += 2.0 * wi * (log1p_exp - y[i] * eta);
         }
         dev
     };
@@ -67,6 +85,10 @@ fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> Lo
         grad.fill(0.0);
 
         for i in 0..n {
+            let wi = obs_w(i);
+            if wi <= 0.0 {
+                continue;
+            }
             let mut eta = beta[0];
             for (r, &jr) in predictors.iter().enumerate() {
                 eta += beta[r + 1] * x_cols[jr][i];
@@ -77,8 +99,8 @@ fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> Lo
                 let e = eta.exp();
                 e / (1.0 + e)
             };
-            let w = (p * (1.0 - p)).max(1e-14);
-            let resid = y[i] - p;
+            let w = wi * (p * (1.0 - p)).max(1e-14);
+            let resid = wi * (y[i] - p);
 
             grad[0] += resid;
             info[(0, 0)] += w;
@@ -137,6 +159,10 @@ fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> Lo
 
     info.fill(0.0);
     for i in 0..n {
+        let wi = obs_w(i);
+        if wi <= 0.0 {
+            continue;
+        }
         let mut eta = beta[0];
         for (r, &jr) in predictors.iter().enumerate() {
             eta += beta[r + 1] * x_cols[jr][i];
@@ -147,7 +173,7 @@ fn fit_logistic_irls(y: &[f64], x_cols: &[Vec<f64>], predictors: &[usize]) -> Lo
             let e = eta.exp();
             e / (1.0 + e)
         };
-        let w = (p * (1.0 - p)).max(1e-14);
+        let w = wi * (p * (1.0 - p)).max(1e-14);
         info[(0, 0)] += w;
         for (r, &jr) in predictors.iter().enumerate() {
             let xr = x_cols[jr][i];
@@ -394,8 +420,7 @@ fn evaluate_logistic_model(
     y: &[f64],
     x_cols: &[Vec<f64>],
     mask: &[bool],
-    p_free: usize,
-    n_always: usize,
+    space: &TermSpace,
     config: &BasLogisticConfig,
 ) -> EvaluatedModel {
     let p = x_cols.len();
@@ -405,10 +430,11 @@ fn evaluate_logistic_model(
         .filter_map(|(j, &inc)| if inc { Some(j) } else { None })
         .collect();
     let k = predictors.len();
-    let k_free = k.saturating_sub(n_always);
+    let k_free = space.k_free(mask);
+    let p_free = space.p_free();
     let log_prior_raw = config.model_prior.log_prior(k_free, p_free);
 
-    let fit = fit_logistic_irls(y, x_cols, &predictors);
+    let fit = fit_logistic_irls(y, x_cols, &predictors, config.weights.as_deref());
     let (log_marg, shrinkage) = if !fit.converged && !fit.deviance.is_finite() {
         (f64::NEG_INFINITY, 0.0)
     } else {
@@ -447,6 +473,7 @@ fn evaluate_logistic_model(
         log_prior_raw,
         fit_stat: fit.deviance,
         shrinkage,
+        df_resid: f64::INFINITY,
         cond_mean,
         cond_sd,
     }
@@ -481,11 +508,33 @@ pub fn bas_glm_logistic(
             "logistic response y must be in [0, 1]".into(),
         ));
     }
-    let y_sum: f64 = y.iter().sum();
-    if y_sum <= 0.0 || y_sum >= n as f64 {
-        return Err(BfError::InvalidInput(
-            "logistic response y must contain both 0s and 1s".into(),
-        ));
+    if let Some(ws) = &config.weights {
+        if ws.len() != n {
+            return Err(BfError::InvalidInput(format!(
+                "weights length {} does not match observation count {}",
+                ws.len(),
+                n
+            )));
+        }
+        if ws.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(BfError::InvalidInput(
+                "logistic weights must be finite and non-negative".into(),
+            ));
+        }
+        let wy: f64 = y.iter().zip(ws).map(|(&yi, &wi)| wi * yi).sum();
+        let w_tot: f64 = ws.iter().sum();
+        if wy <= 0.0 || wy >= w_tot {
+            return Err(BfError::InvalidInput(
+                "weighted logistic response y must contain positive mass for both 0s and 1s".into(),
+            ));
+        }
+    } else {
+        let y_sum: f64 = y.iter().sum();
+        if y_sum <= 0.0 || y_sum >= n as f64 {
+            return Err(BfError::InvalidInput(
+                "logistic response y must contain both 0s and 1s".into(),
+            ));
+        }
     }
     for (j, col) in x_cols.iter().enumerate() {
         if col.len() != n {
@@ -504,28 +553,22 @@ pub fn bas_glm_logistic(
         }
     }
 
-    let mut fixed = vec![false; p];
-    for &idx in &config.include_always {
-        if idx >= p {
-            return Err(BfError::InvalidInput(format!(
-                "include_always index {} out of range 0..{}",
-                idx, p
-            )));
-        }
-        fixed[idx] = true;
-    }
-    let free_indices: Vec<usize> = (0..p).filter(|&j| !fixed[j]).collect();
-    let p_free = free_indices.len();
-    let n_always = p - p_free;
-    let mut null_predictors: Vec<usize> = (0..p).filter(|&j| fixed[j]).collect();
+    let space = TermSpace::new(
+        p,
+        &config.include_always,
+        config.groups.as_deref(),
+        config.parents.as_deref(),
+    )?;
+    let p_free = space.p_free();
+    let mut null_predictors: Vec<usize> = (0..p).filter(|&j| space.fixed_mask[j]).collect();
     null_predictors.sort_unstable();
 
     let exact = p_free <= config.exact_max_p;
     let evaluated: Vec<EvaluatedModel> = if exact {
-        let masks = enumerate_masks(p, &config.include_always);
+        let masks = space.enumerate_valid_masks();
         masks
             .par_iter()
-            .map(|mask| evaluate_logistic_model(y, x_cols, mask, p_free, n_always, config))
+            .map(|mask| evaluate_logistic_model(y, x_cols, mask, &space, config))
             .collect()
     } else {
         let chains = config.mcmc_chains.max(1);
@@ -538,16 +581,19 @@ pub fn bas_glm_logistic(
                         .seed
                         .wrapping_add((c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let mut current = fixed.clone();
+                let mut current = space.fixed_mask.clone();
                 if c > 0 {
-                    for &j in &free_indices {
+                    for unit in &space.free_units {
                         if rng.gen_bool(0.25) {
-                            current[j] = true;
+                            for &col_idx in unit {
+                                current[col_idx] = true;
+                            }
                         }
                     }
+                    space.close_heredity(&mut current);
                 }
                 let mut cur_eval =
-                    evaluate_logistic_model(y, x_cols, &current, p_free, n_always, config);
+                    evaluate_logistic_model(y, x_cols, &current, &space, config);
                 let mut cur_score = cur_eval.log_marg + cur_eval.log_prior_raw;
                 let mut visited = HashSet::new();
                 visited.insert(current.clone());
@@ -555,25 +601,40 @@ pub fn bas_glm_logistic(
                 for _ in 0..iters {
                     let mut prop = current.clone();
                     if rng.gen_bool(0.75) || p_free < 2 {
-                        let idx = free_indices[rng.gen_range(0..p_free)];
-                        prop[idx] = !prop[idx];
+                        let ui = rng.gen_range(0..p_free);
+                        let target_on = !prop[space.free_units[ui][0]];
+                        for &col_idx in &space.free_units[ui] {
+                            prop[col_idx] = target_on;
+                        }
                     } else {
-                        let inc: Vec<usize> =
-                            free_indices.iter().copied().filter(|&j| prop[j]).collect();
-                        let exc: Vec<usize> =
-                            free_indices.iter().copied().filter(|&j| !prop[j]).collect();
+                        let inc: Vec<usize> = (0..p_free)
+                            .filter(|&ui| prop[space.free_units[ui][0]])
+                            .collect();
+                        let exc: Vec<usize> = (0..p_free)
+                            .filter(|&ui| !prop[space.free_units[ui][0]])
+                            .collect();
                         if !inc.is_empty() && !exc.is_empty() {
                             let i1 = inc[rng.gen_range(0..inc.len())];
                             let i2 = exc[rng.gen_range(0..exc.len())];
-                            prop[i1] = false;
-                            prop[i2] = true;
+                            for &col_idx in &space.free_units[i1] {
+                                prop[col_idx] = false;
+                            }
+                            for &col_idx in &space.free_units[i2] {
+                                prop[col_idx] = true;
+                            }
                         } else {
-                            let idx = free_indices[rng.gen_range(0..p_free)];
-                            prop[idx] = !prop[idx];
+                            let ui = rng.gen_range(0..p_free);
+                            let target_on = !prop[space.free_units[ui][0]];
+                            for &col_idx in &space.free_units[ui] {
+                                prop[col_idx] = target_on;
+                            }
                         }
                     }
+                    if !space.is_hereditary(&prop) {
+                        continue;
+                    }
                     let prop_eval =
-                        evaluate_logistic_model(y, x_cols, &prop, p_free, n_always, config);
+                        evaluate_logistic_model(y, x_cols, &prop, &space, config);
                     let prop_score = prop_eval.log_marg + prop_eval.log_prior_raw;
                     visited.insert(prop.clone());
                     let log_acc = prop_score - cur_score;
@@ -589,7 +650,7 @@ pub fn bas_glm_logistic(
             .collect();
 
         let mut unique: HashSet<Vec<bool>> = HashSet::new();
-        unique.insert(fixed.clone());
+        unique.insert(space.fixed_mask.clone());
         for cm in chain_masks {
             for m in cm {
                 unique.insert(m);
@@ -598,7 +659,7 @@ pub fn bas_glm_logistic(
         let masks: Vec<Vec<bool>> = unique.into_iter().collect();
         masks
             .par_iter()
-            .map(|mask| evaluate_logistic_model(y, x_cols, mask, p_free, n_always, config))
+            .map(|mask| evaluate_logistic_model(y, x_cols, mask, &space, config))
             .collect()
     };
 
