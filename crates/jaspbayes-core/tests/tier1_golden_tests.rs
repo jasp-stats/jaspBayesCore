@@ -255,3 +255,113 @@ fn golden_bas_linear_and_logistic() {
         assert!(res.coefficients[2].p_incl_given_data > 0.8);
     }
 }
+
+#[test]
+fn golden_informed_frequencies_and_loglinear() {
+    // 1. Informed Multinomial (`debug.csv` facFive = [20, 20, 20, 20, 20])
+    let counts = [20, 20, 20, 20, 20];
+    let alphas = [1.0; 5];
+    let names: Vec<String> = ["1", "2", "3", "4", "5"].iter().map(|s| s.to_string()).collect();
+
+    // Strict order 1 < 2 < 3 < 4 < 5 (Classic oracle: Null=-8.882498, Enc=-15.341159, Hr~-15.3965)
+    let r_strict = informed_multinomial_bf(
+        &counts,
+        &alphas,
+        &names,
+        "1 < 2 < 3 < 4 < 5",
+        2000,
+        200,
+        5000,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert!((r_strict.log_marglik_null - (-8.882497991614)).abs() < 1e-10);
+    assert!((r_strict.log_marglik_encompassing - (-15.341159387149)).abs() < 1e-10);
+    assert!(
+        (r_strict.log_marglik - (-15.39650717144)).abs() < 0.08,
+        "Informed multinomial strict mismatch: {}",
+        r_strict.log_marglik
+    );
+
+    // Combined equality + inequality: 1 = 2 < 3 < 4 = 5 (Classic oracle: Hr=-12.059455)
+    let r_eq_ineq = informed_multinomial_bf(
+        &counts,
+        &alphas,
+        &names,
+        "1 = 2 < 3 < 4 = 5",
+        2000,
+        200,
+        5000,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert!(
+        (r_eq_ineq.log_marglik - (-12.059454880394)).abs() < 0.05,
+        "Informed multinomial eq+ineq mismatch: {}",
+        r_eq_ineq.log_marglik
+    );
+
+    // 2. Informed Multi-Binomial (`informed_binom.csv`: A=10/40, B=18/40, C=25/40, D=32/40; A < B < C < D)
+    let b_names: Vec<String> = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
+    let r_binom = informed_binomial_bf(
+        &[10, 18, 25, 32],
+        &[40, 40, 40, 40],
+        &[1.0; 4],
+        &[1.0; 4],
+        &b_names,
+        "A < B < C < D",
+        4000,
+        500,
+        2000,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert!((r_binom.log_marglik_null - (-24.321413103816)).abs() < 1e-10);
+    assert!((r_binom.log_marglik_encompassing - (-14.854288266817)).abs() < 1e-10);
+    assert!(
+        (r_binom.log_marglik - (-11.801905197943)).abs() < 0.08,
+        "Informed binomial mismatch: {}",
+        r_binom.log_marglik
+    );
+
+    // 3. Bayesian Log-Linear Regression (`debug.csv` facGender x facExperim = [29, 21, 21, 29])
+    let ll = loglinear_bf(
+        &[29.0, 21.0, 21.0, 29.0],
+        &[2, 2],
+        &[vec![0, 0, 1, 1], vec![0, 1, 0, 1]],
+        &[vec![0], vec![1], vec![0, 1]],
+        LogLinearPrior::Sbh,
+        -1.0,
+        0.0,
+        4000,
+        800,
+        0.5,
+        0.95,
+        1,
+    )
+    .unwrap();
+    assert_eq!(ll.total_models_visited, 2);
+    assert!((ll.summaries[0].post_mean - 3.1977266).abs() < 0.05);
+    assert!(ll.models[0].post_prob > 0.35 && ll.models[1].post_prob > 0.35);
+
+    // 4. Contingency table one-sided support + sample export
+    let ct_ext = contingency_table_bf_ext(
+        &[29, 21, 21, 29],
+        2,
+        2,
+        ContingencySampling::Poisson,
+        1.0,
+        4000,
+        0.95,
+        Alternative::Greater,
+        true,
+        42,
+    )
+    .unwrap();
+    assert_eq!(ct_ext.log_or_draws.len(), 4000);
+    assert_eq!(ct_ext.cramers_v_draws.len(), 4000);
+    assert!(ct_ext.base.bf10 > 1.69);
+}

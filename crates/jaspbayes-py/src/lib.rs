@@ -658,7 +658,7 @@ fn py_multinomial_bf<'py>(
 
 /// Exact Bayesian Contingency Table Test (`BayesFactor::contingencyTableBF`).
 #[pyfunction]
-#[pyo3(signature = (counts, rows, cols, sampling="poisson", prior_concentration=1.0, posterior_samples=10000, ci_level=0.95, seed=42))]
+#[pyo3(signature = (counts, rows, cols, sampling="poisson", prior_concentration=1.0, posterior_samples=10000, ci_level=0.95, alternative="two-sided", return_samples=false, seed=42))]
 #[allow(clippy::too_many_arguments)]
 fn py_contingency_table_bf<'py>(
     py: Python<'py>,
@@ -669,6 +669,8 @@ fn py_contingency_table_bf<'py>(
     prior_concentration: f64,
     posterior_samples: usize,
     ci_level: f64,
+    alternative: &str,
+    return_samples: bool,
     seed: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let samp = match sampling {
@@ -689,9 +691,10 @@ fn py_contingency_table_bf<'py>(
             )))
         }
     };
-    let res = py
+    let alt = parse_alternative(alternative)?;
+    let ext = py
         .allow_threads(|| {
-            contingency_table_bf(
+            contingency_table_bf_ext(
                 &counts,
                 rows,
                 cols,
@@ -699,10 +702,13 @@ fn py_contingency_table_bf<'py>(
                 prior_concentration,
                 posterior_samples,
                 ci_level,
+                alt,
+                return_samples,
                 seed,
             )
         })
         .map_err(to_py_err)?;
+    let res = &ext.base;
     let d = PyDict::new(py);
     d.set_item("rows", res.rows)?;
     d.set_item("cols", res.cols)?;
@@ -719,7 +725,207 @@ fn py_contingency_table_bf<'py>(
         Some(s) => d.set_item("cramers_v", odds_summary_to_py(py, s)?)?,
         None => d.set_item("cramers_v", py.None())?,
     }
+    if return_samples {
+        d.set_item("log_or_draws", ext.log_or_draws)?;
+        d.set_item("cramers_v_draws", ext.cramers_v_draws)?;
+    }
     Ok(d)
+}
+
+fn informed_result_to_py<'py>(
+    py: Python<'py>,
+    res: &InformedFrequencyResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("log_marglik", res.log_marglik)?;
+    d.set_item("marglik_error", res.marglik_error)?;
+    d.set_item("marglik_pct_error", res.marglik_pct_error)?;
+    d.set_item("log_marglik_null", res.log_marglik_null)?;
+    d.set_item("log_marglik_encompassing", res.log_marglik_encompassing)?;
+    d.set_item("log_bf_vs_null", res.log_bf_vs_null)?;
+    d.set_item("log_bf_vs_encompassing", res.log_bf_vs_encompassing)?;
+    d.set_item("post_means", &res.post_means)?;
+    d.set_item("ci_lowers", &res.ci_lowers)?;
+    d.set_item("ci_uppers", &res.ci_uppers)?;
+    d.set_item("ci_level", res.ci_level)?;
+    Ok(d)
+}
+
+/// Informed Bayesian Multinomial Test with order & equality constraints (`multibridge::mult_bf_informed`).
+#[pyfunction]
+#[pyo3(signature = (counts, alphas, group_names, constraint_syntax, mcmc_samples=10000, mcmc_burnin=500, bridge_samples=10000, ci_level=0.95, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn py_informed_multinomial_bf<'py>(
+    py: Python<'py>,
+    counts: Vec<usize>,
+    alphas: Vec<f64>,
+    group_names: Vec<String>,
+    constraint_syntax: &str,
+    mcmc_samples: usize,
+    mcmc_burnin: usize,
+    bridge_samples: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py
+        .allow_threads(|| {
+            informed_multinomial_bf(
+                &counts,
+                &alphas,
+                &group_names,
+                constraint_syntax,
+                mcmc_samples,
+                mcmc_burnin,
+                bridge_samples,
+                ci_level,
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+    informed_result_to_py(py, &res)
+}
+
+/// Informed Bayesian Multi-Binomial Test with order & equality constraints (`multibridge::binom_bf_informed`).
+#[pyfunction]
+#[pyo3(signature = (successes, trials, alphas, betas, group_names, constraint_syntax, mcmc_samples=5000, mcmc_burnin=500, bridge_samples=1000, ci_level=0.95, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn py_informed_binomial_bf<'py>(
+    py: Python<'py>,
+    successes: Vec<usize>,
+    trials: Vec<usize>,
+    alphas: Vec<f64>,
+    betas: Vec<f64>,
+    group_names: Vec<String>,
+    constraint_syntax: &str,
+    mcmc_samples: usize,
+    mcmc_burnin: usize,
+    bridge_samples: usize,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py
+        .allow_threads(|| {
+            informed_binomial_bf(
+                &successes,
+                &trials,
+                &alphas,
+                &betas,
+                &group_names,
+                constraint_syntax,
+                mcmc_samples,
+                mcmc_burnin,
+                bridge_samples,
+                ci_level,
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+    informed_result_to_py(py, &res)
+}
+
+/// Bayesian Log-Linear Regression via hierarchical RJMCMC (`conting::bcct`).
+#[pyfunction]
+#[pyo3(signature = (counts, factor_levels, factor_indices, terms, prior="SBH", prior_shape=-1.0, prior_scale=0.0, n_samples=2000, n_burnin=400, null_move_prob=0.5, ci_level=0.95, seed=1))]
+#[allow(clippy::too_many_arguments)]
+fn py_loglinear_bf<'py>(
+    py: Python<'py>,
+    counts: Vec<f64>,
+    factor_levels: Vec<usize>,
+    factor_indices: Vec<Vec<usize>>,
+    terms: Vec<Vec<usize>>,
+    prior: &str,
+    prior_shape: f64,
+    prior_scale: f64,
+    n_samples: usize,
+    n_burnin: usize,
+    null_move_prob: f64,
+    ci_level: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pr = match prior.to_ascii_uppercase().as_str() {
+        "SBH" => LogLinearPrior::Sbh,
+        "UIP" => LogLinearPrior::Uip,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid loglinear prior '{other}'. Expected 'SBH' or 'UIP'."
+            )))
+        }
+    };
+    let res = py
+        .allow_threads(|| {
+            loglinear_bf(
+                &counts,
+                &factor_levels,
+                &factor_indices,
+                &terms,
+                pr,
+                prior_shape,
+                prior_scale,
+                n_samples,
+                n_burnin,
+                null_move_prob,
+                ci_level,
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("total_models_visited", res.total_models_visited)?;
+    out.set_item("n_draws_kept", res.n_draws_kept)?;
+    out.set_item("accept_rate_rj", res.accept_rate_rj)?;
+    out.set_item("accept_rate_mh", res.accept_rate_mh)?;
+    out.set_item("ci_level", res.ci_level)?;
+
+    let mut models = Vec::with_capacity(res.models.len());
+    for m in &res.models {
+        let md = PyDict::new(py);
+        md.set_item("term_indices", &m.term_indices)?;
+        md.set_item("post_prob", m.post_prob)?;
+        md.set_item("bf10", m.bf10)?;
+        models.push(md);
+    }
+    out.set_item("models", models)?;
+
+    let mut sums = Vec::with_capacity(res.summaries.len());
+    for s in &res.summaries {
+        let sd = PyDict::new(py);
+        sd.set_item("col_index", s.col_index)?;
+        sd.set_item("term_index", s.term_index)?;
+        sd.set_item("factor_levels", &s.factor_levels)?;
+        sd.set_item("post_prob", s.post_prob)?;
+        sd.set_item("post_mean", s.post_mean)?;
+        sd.set_item("post_var", s.post_var)?;
+        sd.set_item("ci_lower", s.ci_lower)?;
+        sd.set_item("ci_upper", s.ci_upper)?;
+        sums.push(sd);
+    }
+    out.set_item("summaries", sums)?;
+
+    let mut subs = Vec::with_capacity(res.submodels.len());
+    for sm in &res.submodels {
+        let smd = PyDict::new(py);
+        smd.set_item("rank", sm.rank)?;
+        smd.set_item("term_indices", &sm.term_indices)?;
+        smd.set_item("post_prob", sm.post_prob)?;
+        smd.set_item("bayesian_p_value", sm.bayesian_p_value)?;
+        let mut ps = Vec::with_capacity(sm.params.len());
+        for p in &sm.params {
+            let pd = PyDict::new(py);
+            pd.set_item("col_index", p.col_index)?;
+            pd.set_item("term_index", p.term_index)?;
+            pd.set_item("factor_levels", &p.factor_levels)?;
+            pd.set_item("post_mean", p.post_mean)?;
+            pd.set_item("post_var", p.post_var)?;
+            pd.set_item("ci_lower", p.ci_lower)?;
+            pd.set_item("ci_upper", p.ci_upper)?;
+            ps.push(pd);
+        }
+        smd.set_item("params", ps)?;
+        subs.push(smd);
+    }
+    out.set_item("submodels", subs)?;
+    Ok(out)
 }
 
 /// Deterministic Exact Bayesian A/B Test (`abtest::ab_test`).
@@ -1828,7 +2034,10 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_wilcoxon_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_binomial_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_multinomial_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_informed_multinomial_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_informed_binomial_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_contingency_table_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_loglinear_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_ab_test_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_pearson_bf_from_stat, m)?)?;
     m.add_function(wrap_pyfunction!(py_pearson_bf, m)?)?;

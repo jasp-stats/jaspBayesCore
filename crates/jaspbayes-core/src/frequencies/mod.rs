@@ -8,11 +8,19 @@
 pub mod abtest;
 pub mod binomial;
 pub mod contingency;
+pub mod informed;
+pub mod loglinear;
 pub mod multinomial;
 
 pub use abtest::{ab_test_bf, AbTestPrior, AbTestResult};
 pub use binomial::{binomial_bf, BinomialResult};
 pub use contingency::{
-    contingency_table_bf, ContingencyResult, ContingencySampling, OddsRatioSummary,
+    contingency_table_bf, contingency_table_bf_ext, ContingencyResult, ContingencyResultExt,
+    ContingencySampling, OddsRatioSummary,
+};
+pub use informed::{informed_binomial_bf, informed_multinomial_bf, InformedFrequencyResult};
+pub use loglinear::{
+    loglinear_bf, LogLinearCoeffRow, LogLinearColMeta, LogLinearModelRow, LogLinearPrior,
+    LogLinearResult, LogLinearSubmodelParam, LogLinearSubmodelResult,
 };
 pub use multinomial::{multinomial_bf, MultinomialCategorySummary, MultinomialResult};

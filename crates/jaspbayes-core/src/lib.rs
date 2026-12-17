@@ -47,9 +47,12 @@ pub use design::sufficient::{StreamingMaximalDesign, WideRmData};
 pub use design::{Column, DataTable, FactorKind, RScaleConfig, Term};
 pub use error::{BfError, Result};
 pub use frequencies::{
-    ab_test_bf, binomial_bf, contingency_table_bf, multinomial_bf, AbTestPrior, AbTestResult,
-    BinomialResult, ContingencyResult, ContingencySampling, MultinomialCategorySummary,
-    MultinomialResult, OddsRatioSummary,
+    ab_test_bf, binomial_bf, contingency_table_bf, contingency_table_bf_ext,
+    informed_binomial_bf, informed_multinomial_bf, loglinear_bf, multinomial_bf, AbTestPrior,
+    AbTestResult, BinomialResult, ContingencyResult, ContingencyResultExt, ContingencySampling,
+    InformedFrequencyResult, LogLinearCoeffRow, LogLinearColMeta, LogLinearModelRow,
+    LogLinearPrior, LogLinearResult, LogLinearSubmodelParam, LogLinearSubmodelResult,
+    MultinomialCategorySummary, MultinomialResult, OddsRatioSummary,
 };
 pub use lm::anova::{anova_bf, anova_bf_wide, eval_models_wide, lm_bf, post_hoc_comparisons};
 pub use lm::gibbs::{
