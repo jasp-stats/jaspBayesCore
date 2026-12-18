@@ -420,18 +420,30 @@ fn build_mixed_inputs(
     covariates: Option<BTreeMap<String, Vec<f64>>>,
     fixed_terms: Option<&Bound<'_, PyList>>,
     random_effects: &Bound<'_, PyList>,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<(DataTable, Vec<Term>, Vec<RandomEffectSpec>)> {
     let mut dt = DataTable::new(y).map_err(to_py_err)?;
+    let mut level_map = factor_levels.unwrap_or_default();
     if let Some(ff) = fixed_factors {
         for (name, vals) in ff {
-            dt.add_factor(name, &vals, FactorKind::Fixed)
-                .map_err(to_py_err)?;
+            if let Some(lvls) = level_map.remove(&name) {
+                dt.add_factor_with_levels(name, &vals, lvls, FactorKind::Fixed)
+                    .map_err(to_py_err)?;
+            } else {
+                dt.add_factor(name, &vals, FactorKind::Fixed)
+                    .map_err(to_py_err)?;
+            }
         }
     }
     if let Some(rf) = random_factors {
         for (name, vals) in rf {
-            dt.add_factor(name, &vals, FactorKind::Random)
-                .map_err(to_py_err)?;
+            if let Some(lvls) = level_map.remove(&name) {
+                dt.add_factor_with_levels(name, &vals, lvls, FactorKind::Random)
+                    .map_err(to_py_err)?;
+            } else {
+                dt.add_factor(name, &vals, FactorKind::Random)
+                    .map_err(to_py_err)?;
+            }
         }
     }
     if let Some(cov) = covariates {
@@ -471,7 +483,8 @@ fn build_mixed_inputs(
     max_treedepth=10,
     ci_level=0.95,
     use_low_rank_mass_matrix=true,
-    seed=1
+    seed=1,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn py_fit_blmm(
@@ -492,6 +505,7 @@ pub fn py_fit_blmm(
     ci_level: f64,
     use_low_rank_mass_matrix: bool,
     seed: u64,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<PyMixedFit> {
     let (dt, fterms, re_specs) = build_mixed_inputs(
         y,
@@ -500,6 +514,7 @@ pub fn py_fit_blmm(
         covariates,
         fixed_terms,
         random_effects,
+        factor_levels,
     )?;
     let cfg = MixedConfig {
         family: Family::Gaussian,
@@ -543,7 +558,8 @@ pub fn py_fit_blmm(
     max_treedepth=10,
     ci_level=0.95,
     use_low_rank_mass_matrix=true,
-    seed=1
+    seed=1,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn py_fit_bglmm(
@@ -567,6 +583,7 @@ pub fn py_fit_bglmm(
     ci_level: f64,
     use_low_rank_mass_matrix: bool,
     seed: u64,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<PyMixedFit> {
     let fam = Family::from_str_jasp(family).map_err(to_py_err)?;
     let lnk = match link {
@@ -580,6 +597,7 @@ pub fn py_fit_bglmm(
         covariates,
         fixed_terms,
         random_effects,
+        factor_levels,
     )?;
     let cfg = MixedConfig {
         family: fam,

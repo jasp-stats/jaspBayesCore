@@ -99,6 +99,49 @@ impl DataTable {
         Ok(())
     }
 
+    /// Add a categorical factor preserving explicit caller-specified `levels` order
+    /// (e.g., Arrow `Dictionary` / Polars `pl.Enum` category order instead of lexicographical sorting).
+    pub fn add_factor_with_levels<S: AsRef<str>>(
+        &mut self,
+        name: impl Into<String>,
+        values: &[S],
+        levels: Vec<String>,
+        kind: FactorKind,
+    ) -> Result<()> {
+        if values.len() != self.y.len() {
+            return Err(BfError::InvalidInput(format!(
+                "Factor length {} does not match response length {}",
+                values.len(),
+                self.y.len()
+            )));
+        }
+        if levels.len() < 2 {
+            return Err(BfError::Design(format!(
+                "Factor must have at least 2 distinct levels (got {})",
+                levels.len()
+            )));
+        }
+        let mut map = BTreeMap::new();
+        for (i, lvl) in levels.iter().enumerate() {
+            if map.insert(lvl.as_str(), i).is_some() {
+                return Err(BfError::InvalidInput(format!(
+                    "Duplicate factor level '{lvl}'"
+                )));
+            }
+        }
+        let mut codes = Vec::with_capacity(values.len());
+        for v in values {
+            let s = v.as_ref();
+            let Some(&idx) = map.get(s) else {
+                return Err(BfError::InvalidInput(format!(
+                    "Factor value '{s}' not found in provided levels {levels:?}"
+                )));
+            };
+            codes.push(idx);
+        }
+        self.add_factor_codes(name, levels, codes, kind)
+    }
+
     /// Add a categorical factor directly from pre-encoded level indices `0..levels.len()`.
     pub fn add_factor_codes(
         &mut self,
@@ -268,5 +311,47 @@ impl Default for RScaleConfig {
             rscale_cont: std::f64::consts::SQRT_2 / 4.0,
             rscale_effects: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_factor_with_levels_preserves_non_alphabetical_order() {
+        let mut dt = DataTable::new(vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let vals = vec!["Control", "Active", "Control", "Active"];
+        let lvls = vec!["Control".to_string(), "Active".to_string()];
+        dt.add_factor_with_levels("trt", &vals, lvls.clone(), FactorKind::Fixed)
+            .unwrap();
+        match dt.columns.get("trt").unwrap() {
+            Column::Factor { levels, codes, kind } => {
+                assert_eq!(levels, &lvls);
+                assert_eq!(codes, &vec![0, 1, 0, 1]);
+                assert_eq!(*kind, FactorKind::Fixed);
+            }
+            _ => panic!("expected Factor column"),
+        }
+    }
+
+    #[test]
+    fn add_factor_with_levels_rejects_unknown_or_duplicate_levels() {
+        let mut dt = DataTable::new(vec![1.0, 2.0]).unwrap();
+        let err_dup = dt.add_factor_with_levels(
+            "a",
+            &["X", "X"],
+            vec!["X".into(), "X".into()],
+            FactorKind::Fixed,
+        );
+        assert!(err_dup.is_err());
+
+        let err_missing = dt.add_factor_with_levels(
+            "b",
+            &["X", "Y"],
+            vec!["X".into(), "Z".into()],
+            FactorKind::Fixed,
+        );
+        assert!(err_missing.is_err());
     }
 }

@@ -110,15 +110,27 @@ fn build_data_table(
     fixed_factors: BTreeMap<String, Vec<String>>,
     random_factors: BTreeMap<String, Vec<String>>,
     covariates: BTreeMap<String, Vec<f64>>,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<DataTable> {
     let mut dt = DataTable::new(y).map_err(to_py_err)?;
+    let mut level_map = factor_levels.unwrap_or_default();
     for (name, vals) in fixed_factors {
-        dt.add_factor(name, &vals, FactorKind::Fixed)
-            .map_err(to_py_err)?;
+        if let Some(lvls) = level_map.remove(&name) {
+            dt.add_factor_with_levels(name, &vals, lvls, FactorKind::Fixed)
+                .map_err(to_py_err)?;
+        } else {
+            dt.add_factor(name, &vals, FactorKind::Fixed)
+                .map_err(to_py_err)?;
+        }
     }
     for (name, vals) in random_factors {
-        dt.add_factor(name, &vals, FactorKind::Random)
-            .map_err(to_py_err)?;
+        if let Some(lvls) = level_map.remove(&name) {
+            dt.add_factor_with_levels(name, &vals, lvls, FactorKind::Random)
+                .map_err(to_py_err)?;
+        } else {
+            dt.add_factor(name, &vals, FactorKind::Random)
+                .map_err(to_py_err)?;
+        }
     }
     for (name, vals) in covariates {
         dt.add_continuous(name, vals).map_err(to_py_err)?;
@@ -1288,7 +1300,8 @@ fn py_bas_glm_logistic<'py>(
     rscale_effects=None,
     method="auto",
     iterations=10000,
-    seed=42
+    seed=42,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_lm_bf<'py>(
@@ -1305,9 +1318,10 @@ fn py_lm_bf<'py>(
     method: &str,
     iterations: usize,
     seed: u64,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let int_method = parse_method(method)?;
-    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates, factor_levels)?;
     let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
     let rscales = RScaleConfig {
         rscale_fixed,
@@ -1353,7 +1367,8 @@ fn py_lm_bf<'py>(
     enforce_marginality=true,
     method="auto",
     iterations=10000,
-    seed=42
+    seed=42,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_anova_bf<'py>(
@@ -1376,10 +1391,11 @@ fn py_anova_bf<'py>(
     method: &str,
     iterations: usize,
     seed: u64,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let int_method = parse_method(method)?;
     let mp = parse_model_prior(model_prior, prior_alpha, prior_beta, prior_p)?;
-    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates, factor_levels)?;
 
     let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
     let rscales = RScaleConfig {
@@ -1455,7 +1471,8 @@ fn py_anova_bf<'py>(
     iterations=4000,
     n_chains=4,
     ci_level=0.95,
-    seed=42
+    seed=42,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_sample_posterior<'py>(
@@ -1473,8 +1490,9 @@ fn py_sample_posterior<'py>(
     n_chains: usize,
     ci_level: f64,
     seed: u64,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates, factor_levels)?;
 
     let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
     let rscales = RScaleConfig {
@@ -1545,7 +1563,8 @@ fn posterior_result_to_py<'py>(
     rscale_fixed=0.5,
     rscale_random=1.0,
     rscale_cont=0.3535533905932738,
-    rscale_effects=None
+    rscale_effects=None,
+    factor_levels=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_eval_log_integrand<'py>(
@@ -1560,8 +1579,9 @@ fn py_eval_log_integrand<'py>(
     rscale_random: f64,
     rscale_cont: f64,
     rscale_effects: Option<BTreeMap<String, f64>>,
+    factor_levels: Option<BTreeMap<String, Vec<String>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let dt = build_data_table(y, fixed_factors, random_factors, covariates)?;
+    let dt = build_data_table(y, fixed_factors, random_factors, covariates, factor_levels)?;
     let term_objs: Vec<Term> = terms.into_iter().map(Term::new).collect();
     let rscales = RScaleConfig {
         rscale_fixed,
@@ -1609,7 +1629,7 @@ fn py_eval_log_integrand<'py>(
 
 /// Bayesian post-hoc pairwise comparisons with optional Westfall-Johnson-Utts multiplicity correction.
 #[pyfunction]
-#[pyo3(signature = (y, factor_vals, paired=false, null_control=true, rscale=0.7071067811865476))]
+#[pyo3(signature = (y, factor_vals, paired=false, null_control=true, rscale=0.7071067811865476, levels=None))]
 fn py_post_hoc_comparisons<'py>(
     py: Python<'py>,
     y: Vec<f64>,
@@ -1617,10 +1637,16 @@ fn py_post_hoc_comparisons<'py>(
     paired: bool,
     null_control: bool,
     rscale: f64,
+    levels: Option<Vec<String>>,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     let mut dt = DataTable::new(y).map_err(to_py_err)?;
-    dt.add_factor("factor", &factor_vals, FactorKind::Fixed)
-        .map_err(to_py_err)?;
+    if let Some(lvls) = levels {
+        dt.add_factor_with_levels("factor", &factor_vals, lvls, FactorKind::Fixed)
+            .map_err(to_py_err)?;
+    } else {
+        dt.add_factor("factor", &factor_vals, FactorKind::Fixed)
+            .map_err(to_py_err)?;
+    }
     let rows = py
         .allow_threads(|| post_hoc_comparisons(&dt, "factor", paired, null_control, rscale))
         .map_err(to_py_err)?;
