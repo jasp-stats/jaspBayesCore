@@ -13,8 +13,8 @@ use crate::error::{BfError, Result};
 use crate::mixed::diagnostics::{
     bfmi, hpd_interval_sorted, quantile_sorted, summarize_chains, ParamDiagnosticSummary,
 };
-use crate::mixed::loo::{compute_waic_and_loo, FitStats};
-use crate::mixed::model::{decode_draw, ChainRawOutput, DecodedDraw};
+use crate::mixed::loo::{compute_waic_and_loo_streaming, FitStats};
+use crate::mixed::model::{decode_draw_params, ChainRawOutput, DecodedDrawParams, ProgressCallback};
 use crate::mixed::model_spec::{CompiledMixedModel, PredictorMeta};
 
 /// A single row in a `stanova`-style term summary table.
@@ -188,20 +188,21 @@ pub struct MixedFit {
     pub fixed_names: Vec<String>,
 }
 
-/// Build a full `MixedFit` from raw parallel NUTS chain outputs.
-pub fn build_mixed_fit(
+/// Build a full `MixedFit` from raw parallel NUTS chain outputs, using O(S) streaming
+/// WAIC/PSIS-LOO (no `S x N` log-likelihood matrix) and optional progress/cancellation ticks.
+pub fn build_mixed_fit_with_progress(
     compiled: CompiledMixedModel,
     raw_chains: Vec<ChainRawOutput>,
     warmup: usize,
     ci_level: f64,
-) -> MixedFit {
+    on_progress: Option<ProgressCallback>,
+) -> Result<MixedFit> {
     let n_chains = raw_chains.len();
     let n_draws = raw_chains[0].unconstrained_draws.len();
     let total_draws = n_chains * n_draws;
 
-    // 1. Decode all draws into constrained parameters + pointwise log-likelihoods
-    let mut decoded_chains: Vec<Vec<DecodedDraw>> = Vec::with_capacity(n_chains);
-    let mut all_log_lik: Vec<Vec<f64>> = Vec::with_capacity(total_draws);
+    // 1. Decode all draws into compact constrained parameters ONLY (zero O(N) allocation)
+    let mut decoded_chains: Vec<Vec<DecodedDrawParams>> = Vec::with_capacity(n_chains);
     let mut fixed_draws: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n_chains);
 
     let mut divergences = 0usize;
@@ -216,8 +217,7 @@ pub fn build_mixed_fit(
         let mut d_chain = Vec::with_capacity(n_draws);
         let mut f_chain = Vec::with_capacity(n_draws);
         for theta in &ch.unconstrained_draws {
-            let dec = decode_draw(&compiled, theta);
-            all_log_lik.push(dec.log_lik.clone());
+            let dec = decode_draw_params(&compiled, theta);
             f_chain.push(dec.fixed_uncentered.clone());
             d_chain.push(dec);
         }
@@ -319,8 +319,9 @@ pub fn build_mixed_fit(
     // 5. Reassemble VarCorr and ranef by parent RandomEffectSpec
     let (var_corr, ranef) = assemble_var_corr_and_ranef(&compiled, &decoded_chains, total_draws);
 
-    // 6. Compute WAIC & PSIS-LOO
-    let fit_stats = compute_waic_and_loo(&all_log_lik);
+    // 6. Compute WAIC & PSIS-LOO via streaming parallel chunk evaluation (zero S x N RAM!)
+    let flat_draws: Vec<&DecodedDrawParams> = decoded_chains.iter().flatten().collect();
+    let fit_stats = compute_waic_and_loo_streaming(&compiled, &flat_draws, on_progress.as_ref())?;
 
     // 7. Compute `stanova` tables in both `deviation` and `marginalMeans` modes
     let stanova_deviations = compute_stanova_tables(&compiled, &fixed_draws, true, ci_level);
@@ -340,7 +341,7 @@ pub fn build_mixed_fit(
         min_ess_tail,
     };
 
-    MixedFit {
+    Ok(MixedFit {
         compiled,
         ci_level,
         stanova_deviations,
@@ -353,12 +354,23 @@ pub fn build_mixed_fit(
         diagnostics,
         fixed_draws,
         fixed_names,
-    }
+    })
+}
+
+/// Build a full `MixedFit` from raw parallel NUTS chain outputs (backwards-compatible wrapper).
+pub fn build_mixed_fit(
+    compiled: CompiledMixedModel,
+    raw_chains: Vec<ChainRawOutput>,
+    warmup: usize,
+    ci_level: f64,
+) -> MixedFit {
+    build_mixed_fit_with_progress(compiled, raw_chains, warmup, ci_level, None)
+        .expect("build_mixed_fit without progress callback cannot be cancelled")
 }
 
 fn assemble_var_corr_and_ranef(
     compiled: &CompiledMixedModel,
-    decoded_chains: &[Vec<DecodedDraw>],
+    decoded_chains: &[Vec<DecodedDrawParams>],
     total_draws: usize,
 ) -> (Vec<VarCorrGroup>, Vec<RanefGroup>) {
     // Group compiled blocks by parent_spec_idx

@@ -1,11 +1,12 @@
 //! PyO3 Python bindings for Bayesian Mixed Models (`BLMM` / `BGLMM` / `emmeans` / `emtrends`).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use jaspbayes_core::{
-    fit_bglmm, fit_blmm, DataTable, EmmeansResult, FactorKind, Family, FitStats, Link,
-    McmcDiagnostics, MixedConfig, MixedFit, ParamDiagnosticSummary, RandomEffectSpec, RanefGroup,
-    StanovaTermTable, Term, VarCorrGroup,
+    fit_bglmm_with_progress, fit_blmm_with_progress, BfError, DataTable, EmmeansResult, FactorKind,
+    Family, FitStats, Link, McmcDiagnostics, MixedConfig, MixedFit, ParamDiagnosticSummary,
+    ProgressCallback, RandomEffectSpec, RanefGroup, StanovaTermTable, Term, VarCorrGroup,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -465,6 +466,54 @@ fn build_mixed_inputs(
     Ok((dt, fterms, re_specs))
 }
 
+/// Wrap an optional Python callable `(completed: int, total: int, phase: str) -> bool | None`
+/// into a thread-safe Rust `ProgressCallback`. Any exception raised by the callback (e.g.
+/// `jasp.CancelledError`) aborts sampling immediately and is re-raised on the calling thread.
+fn make_py_progress_cb(
+    cb: Option<PyObject>,
+) -> (Option<ProgressCallback>, Arc<Mutex<Option<PyErr>>>) {
+    let py_err_slot: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
+    let Some(py_cb) = cb else {
+        return (None, py_err_slot);
+    };
+    let err_clone = Arc::clone(&py_err_slot);
+    let wrapped: ProgressCallback = Arc::new(move |done: usize, total: usize, phase: &str| {
+        Python::with_gil(|py| match py_cb.call1(py, (done, total, phase)) {
+            Ok(res) => match res.extract::<bool>(py) {
+                Ok(keep_going) => keep_going,
+                Err(_) => true,
+            },
+            Err(err) => {
+                if let Ok(mut guard) = err_clone.lock() {
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                }
+                false
+            }
+        })
+    });
+    (Some(wrapped), py_err_slot)
+}
+
+fn finish_mixed_result(
+    res: jaspbayes_core::Result<MixedFit>,
+    py_err_slot: Arc<Mutex<Option<PyErr>>>,
+) -> PyResult<PyMixedFit> {
+    match res {
+        Ok(fit) => Ok(PyMixedFit { inner: fit }),
+        Err(BfError::Cancelled) => {
+            if let Ok(mut guard) = py_err_slot.lock() {
+                if let Some(err) = guard.take() {
+                    return Err(err);
+                }
+            }
+            Err(PyValueError::new_err("Analysis cancelled"))
+        }
+        Err(e) => Err(to_py_err(e)),
+    }
+}
+
 /// Fit a Bayesian Linear Mixed Model (`jaspMixedModels::MixedModelsBLMM`).
 #[pyfunction]
 #[pyo3(signature = (
@@ -484,7 +533,8 @@ fn build_mixed_inputs(
     ci_level=0.95,
     use_low_rank_mass_matrix=true,
     seed=1,
-    factor_levels=None
+    factor_levels=None,
+    progress_callback=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn py_fit_blmm(
@@ -506,6 +556,7 @@ pub fn py_fit_blmm(
     use_low_rank_mass_matrix: bool,
     seed: u64,
     factor_levels: Option<BTreeMap<String, Vec<String>>>,
+    progress_callback: Option<PyObject>,
 ) -> PyResult<PyMixedFit> {
     let (dt, fterms, re_specs) = build_mixed_inputs(
         y,
@@ -533,8 +584,9 @@ pub fn py_fit_blmm(
         use_low_rank_mass_matrix,
         seed,
     };
-    let fit = py.allow_threads(|| fit_blmm(&dt, cfg)).map_err(to_py_err)?;
-    Ok(PyMixedFit { inner: fit })
+    let (cb, err_slot) = make_py_progress_cb(progress_callback);
+    let res = py.allow_threads(|| fit_blmm_with_progress(&dt, cfg, cb));
+    finish_mixed_result(res, err_slot)
 }
 
 /// Fit a Bayesian Generalized Linear Mixed Model (`jaspMixedModels::MixedModelsBGLMM`).
@@ -559,7 +611,8 @@ pub fn py_fit_blmm(
     ci_level=0.95,
     use_low_rank_mass_matrix=true,
     seed=1,
-    factor_levels=None
+    factor_levels=None,
+    progress_callback=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn py_fit_bglmm(
@@ -584,6 +637,7 @@ pub fn py_fit_bglmm(
     use_low_rank_mass_matrix: bool,
     seed: u64,
     factor_levels: Option<BTreeMap<String, Vec<String>>>,
+    progress_callback: Option<PyObject>,
 ) -> PyResult<PyMixedFit> {
     let fam = Family::from_str_jasp(family).map_err(to_py_err)?;
     let lnk = match link {
@@ -616,8 +670,7 @@ pub fn py_fit_bglmm(
         use_low_rank_mass_matrix,
         seed,
     };
-    let fit = py
-        .allow_threads(|| fit_bglmm(&dt, &cfg))
-        .map_err(to_py_err)?;
-    Ok(PyMixedFit { inner: fit })
+    let (cb, err_slot) = make_py_progress_cb(progress_callback);
+    let res = py.allow_threads(|| fit_bglmm_with_progress(&dt, &cfg, cb));
+    finish_mixed_result(res, err_slot)
 }

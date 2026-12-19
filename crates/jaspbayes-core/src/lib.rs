@@ -65,10 +65,10 @@ pub use lm::{
 };
 #[cfg(feature = "mixed")]
 pub use mixed::{
-    fit_bglmm, fit_blmm, fit_mixed_model, CompiledMixedModel, ContrastRow, EmmeansResult,
-    EmmeansRow, Family, FitStats, Link, McmcDiagnostics, MixedConfig, MixedFit,
-    ParamDiagnosticSummary, RandomEffectSpec, RanefGroup, StanovaRow, StanovaTermTable,
-    VarCorrGroup,
+    fit_bglmm, fit_bglmm_with_progress, fit_blmm, fit_blmm_with_progress, fit_mixed_model,
+    fit_mixed_model_with_progress, CompiledMixedModel, ContrastRow, EmmeansResult, EmmeansRow,
+    Family, FitStats, Link, McmcDiagnostics, MixedConfig, MixedFit, ParamDiagnosticSummary,
+    ProgressCallback, RandomEffectSpec, RanefGroup, StanovaRow, StanovaTermTable, VarCorrGroup,
 };
 pub use regression::{
     bas_glm_logistic, bas_lm, BasCoeffSummary, BasLinearConfig, BasLinearPrior, BasLinearResult,

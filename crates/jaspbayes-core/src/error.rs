@@ -13,6 +13,9 @@ pub enum BfError {
 
     #[error("Design matrix error: {0}")]
     Design(String),
+
+    #[error("Operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, BfError>;
