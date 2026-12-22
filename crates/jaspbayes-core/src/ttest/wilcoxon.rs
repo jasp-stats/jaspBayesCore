@@ -52,6 +52,7 @@ fn compute_ranks(vals: &[f64]) -> Vec<f64> {
 /// - `log P(delta >  0 | data) = logsumexp_t(log_ndtr(+mean_t / sd_t)) - ln(M)`
 ///
 /// Zero bandwidth bias, zero `1e-300` clamping, and zero sign reversal even at `|z| > 38`!
+// @method: rank-savage-dickey-rb
 fn savage_dickey_rb_bf(
     samples: &[f64],
     rb_log_d0: &[f64],
@@ -142,6 +143,7 @@ fn savage_dickey_rb_bf(
 /// Bayesian Mann-Whitney U (independent two-sample rank-sum) test.
 ///
 /// Runs `n_chains` chains of `n_samples` latent-normal Gibbs iterations in parallel.
+// @method: rank-mann-whitney-bf
 pub fn mann_whitney_bf(
     x: &[f64],
     y: &[f64],
@@ -305,6 +307,7 @@ pub fn mann_whitney_bf(
 /// `.signRankGibbsSampler`: retains zero differences in the latent rank augmentation
 /// (`sign(0) = 0`, smallest `|z_i|` bounds, random `±1` sign drawn each Gibbs iteration)
 /// so null-supporting zero differences contribute properly to the posterior around `delta = 0`.
+// @method: rank-wilcoxon-signed-rank-bf
 pub fn wilcoxon_signed_rank_bf(
     diffs: &[f64],
     rscale: f64,

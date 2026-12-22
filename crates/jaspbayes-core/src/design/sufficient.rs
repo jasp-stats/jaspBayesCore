@@ -453,6 +453,7 @@ impl MaximalDesign {
     ///   a **single** Zellner `g`-prior block `g_cont` with prior precision
     ///   `(1/g_cont) * (X_{c,centered}^T X_{c,centered} / N)`, realized exactly by
     ///   whitening `Z_c = X_c * R_c^{-1}` where `R_c^T R_c = X_{c,centered}^T X_{c,centered} / N`.
+    // @method: design-slice-submodel
     pub fn slice_submodel(&self, term_indices: &[usize]) -> SubModelSufficient {
         // Order: all non-continuous terms first, then all continuous terms merged into one block at the end
         let mut non_cont_terms = Vec::new();
@@ -908,6 +909,7 @@ impl StreamingMaximalDesign {
     ///
     /// Returns `Ok(None)` ONLY when crossed random factors (`>= 2` distinct random variables)
     /// or `continuous:random` interactions are present (caller falls back to dense `MaximalDesign`).
+    // @method: design-streaming-table
     pub fn try_build_from_table(
         data: &DataTable,
         terms: &[Term],
@@ -1232,6 +1234,7 @@ impl StreamingMaximalDesign {
 
     /// Build a streaming maximal design directly from wide repeated-measures columns
     /// with ZERO melting, ZERO string allocation, and < 1 MB working RAM even at 10M subjects!
+    // @method: design-streaming-wide
     pub fn build_from_wide(
         wide: &WideRmData<'_>,
         terms: &[Term],
@@ -1962,6 +1965,7 @@ fn compile_terms(
 /// Moore-Penrose inverse square root `V diag(lam^{-1/2}) V^T` when `P_c` is rank-deficient
 /// (collinear covariates or empty interaction cells), so null directions drop out cleanly
 /// instead of silently skipping Zellner whitening.
+// @method: design-cont-whitening
 fn compute_cont_whitening(p_c: &DMatrix<f64>) -> Option<DMatrix<f64>> {
     let p_cont = p_c.nrows();
     if p_cont == 0 {

@@ -29,6 +29,7 @@ fn softplus(x: f64) -> f64 {
 /// - If `n2_opt` is `None`: one-sample or paired t-test (`n_eff = n1`, `df = n1 - 1`).
 /// - If `n2_opt` is `Some(n2)`: independent two-sample t-test (`n_eff = n1*n2/(n1+n2)`, `df = n1 + n2 - 2`).
 /// - `rscale`: Cauchy prior scale on effect size `delta` (JASP default: `sqrt(2)/2`).
+// @method: jzs-ttest-bf
 pub fn ttest_bf_from_stat(
     t: f64,
     n1: usize,
@@ -216,6 +217,7 @@ pub fn ttest_bf_from_stat(
 }
 
 /// One-sample Bayesian t-test against `mu0` (default 0.0).
+// @method: jzs-ttest-one-sample
 pub fn one_sample_ttest_bf(
     x: &[f64],
     mu0: f64,
@@ -238,6 +240,7 @@ pub fn one_sample_ttest_bf(
 }
 
 /// Paired-samples Bayesian t-test on `(x, y)` (tests `x - y` against 0).
+// @method: jzs-ttest-paired
 pub fn paired_ttest_bf(
     x: &[f64],
     y: &[f64],
@@ -257,6 +260,7 @@ pub fn paired_ttest_bf(
 }
 
 /// Independent two-sample Bayesian t-test (equal-variance Student t-statistic).
+// @method: jzs-ttest-independent
 pub fn independent_ttest_bf(
     x: &[f64],
     y: &[f64],
@@ -339,6 +343,7 @@ pub fn ttest_posterior_curve(
 }
 
 /// Compute a Bayes factor robustness curve across a grid of Cauchy prior widths `r_values` in parallel.
+// @method: jzs-ttest-robustness
 pub fn robustness_curve(
     t: f64,
     n1: usize,
@@ -367,6 +372,7 @@ pub fn sequential_one_sample(
 }
 
 /// Parallel one-sample / paired sequential analysis with optional checkpoint indices (`k` in `2..=x.len()`).
+// @method: jzs-ttest-sequential-one-sample
 pub fn sequential_one_sample_at(
     x: &[f64],
     mu0: f64,
@@ -419,6 +425,7 @@ pub fn sequential_one_sample_at(
 ///
 /// `groups` marks each observation as `0` (group 1), `1` (group 2), or any other value (ignored).
 /// Evaluates all valid indices where `n1 >= 2 && n2 >= 2`, or sub-sampled `max_points` checkpoints.
+// @method: jzs-ttest-sequential-independent
 pub fn sequential_independent(
     values: &[f64],
     groups: &[u8],

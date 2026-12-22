@@ -474,6 +474,7 @@ pub(crate) fn validate_prior(prior: EffectSizePrior) -> Result<()> {
 }
 
 /// Compute informed Bayesian t-test BF10 from sufficient statistics.
+// @method: informed-ttest-bf
 pub fn informed_ttest_bf_from_stat(
     t: f64,
     n1: usize,
@@ -759,6 +760,7 @@ fn posterior_summary_from_precomputed(
 }
 
 /// Compute exact posterior median and credible interval for `delta`.
+// @method: informed-ttest-posterior-summary
 pub fn informed_posterior_summary(
     t: f64,
     n1: usize,
@@ -793,6 +795,7 @@ pub fn informed_posterior_summary(
 
 /// Compute exact posterior summary, Savage-Dickey densities at `delta = 0`, and
 /// prior/posterior density curves on an automatically chosen plotting grid.
+// @method: informed-ttest-posterior-curve
 pub fn informed_posterior_curve(
     t: f64,
     n1: usize,

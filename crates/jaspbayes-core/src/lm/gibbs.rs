@@ -52,6 +52,7 @@ fn sample_gamma_safe(shape: f64, scale: f64, rng: &mut ChaCha8Rng) -> Result<f64
 
 /// Sample posterior parameters of a single candidate model specified by `term_indices`
 /// using parallel chains of the exact conjugate Gibbs sampler.
+// @method: lm-gibbs-posterior
 pub fn sample_posterior(
     design: &MaximalDesign,
     term_indices: &[usize],
@@ -268,6 +269,7 @@ pub fn sample_posterior(
 /// Sample exact marginal posteriors for `mu`, all fixed/continuous factor-level effects,
 /// `sig2`, and exact Gelman Bayesian `R^2` (including all `N` subject random effects & slopes)
 /// directly from a `StreamingMaximalDesign` in **O(1) time and O(1) memory in `N`**.
+// @method: lm-collapsed-posterior
 pub fn sample_posterior_streaming(
     design: &StreamingMaximalDesign,
     term_indices: &[usize],
@@ -1227,6 +1229,7 @@ fn draw_schur_conditional(
 
 /// Exact Cochran's theorem draw of `(Phi^T z, ||z||^2)` for `z ~ N(0, I_count)` given only the
 /// `3 x 3` Gram matrix `P = Phi^T Phi` (`count >= 1`), in O(1) time regardless of `count`!
+// @method: lm-cochran-r2
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn draw_cochran_3(

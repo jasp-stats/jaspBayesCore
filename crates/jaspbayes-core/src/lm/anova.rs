@@ -26,6 +26,7 @@ use crate::ttest::jzs::{independent_ttest_bf, paired_ttest_bf};
 use crate::ttest::{Alternative, EffectSizePrior};
 
 /// Evaluate a single linear model (`lmBF`) against the intercept-only null model.
+// @method: lm-bf
 pub fn lm_bf(
     data: &DataTable,
     terms: &[Term],
@@ -67,6 +68,7 @@ fn validate_model_prior(prior: ModelPrior) -> Result<()> {
 }
 
 /// Run a complete Bayesian ANOVA / ANCOVA / RM-ANOVA across the full candidate model space.
+// @method: lm-anova-bf
 pub fn anova_bf(
     data: &DataTable,
     terms: &[Term],
@@ -123,6 +125,7 @@ pub fn anova_bf(
 }
 
 /// Run a complete Bayesian Repeated Measures ANOVA directly from wide zero-copy slices!
+// @method: lm-anova-bf-wide
 pub fn anova_bf_wide(
     wide: &WideRmData<'_>,
     terms: &[Term],
@@ -417,6 +420,7 @@ fn compute_effects_all_models(
 /// Inclusion Bayes factors across MATCHED models (Sebastiaan Mathôt / JASP definition):
 /// - Exclude models containing any higher-order interaction involving `effect`.
 /// - For an interaction `A:B`, only consider models that contain all its lower-order components (`A` and `B`).
+// @method: lm-effects-matched
 fn compute_effects_matched_models(
     terms: &[Term],
     nuisance_flags: &[bool],
@@ -505,6 +509,7 @@ fn compute_effects_matched_models(
 
 /// Bayesian post-hoc pairwise comparisons for a factor, with optional
 /// Westfall, Johnson, & Utts (1997) multiplicity correction (matching JASP).
+// @method: lm-post-hoc
 pub fn post_hoc_comparisons(
     data: &DataTable,
     factor_name: &str,

@@ -263,6 +263,7 @@ pub fn log_dinv_chisq_1_log_g(u: f64, r: f64) -> f64 {
 /// and combines `log_const + g(s*)` via Stirling's correction so neither huge `df` (up to `1e16+`)
 /// nor huge `|ncp|` cancels, and dynamically expands tail cutoffs so opposite-sign `t*ncp < 0`
 /// exponential tails achieve ~14 digits of precision.
+// @method: special-log-dnct
 pub fn log_dnct(t: f64, df: f64, ncp: f64) -> f64 {
     if ncp == 0.0 {
         return log_dt(t, df);

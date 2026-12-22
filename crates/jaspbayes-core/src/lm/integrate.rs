@@ -20,6 +20,7 @@ use crate::math::quad::{quad_log_inf, quad_log_semi_inf_lower, quad_log_semi_inf
 use crate::math::special::{log_add_exp, logsumexp, norm_ppf};
 
 /// Integrate `exp(log_target(u))` over `R^m` to compute `log BF10` against the intercept-only null model.
+// @method: lm-integrate-submodel
 pub fn integrate_submodel(eval: &SubModelEvaluator, cfg: &LmBfConfig) -> Result<LmBfResult> {
     let m = eval.dim();
     if m == 0 {
@@ -327,6 +328,7 @@ fn run_damped_newton(eval: &SubModelEvaluator, u_init: Vec<f64>) -> (Vec<f64>, f
 /// Find the global posterior mode of `log_target(u)` via multi-start grid + coordinate line scans
 /// followed by damped Newton with Armijo backtracking, returning
 /// `(u_hat, f_hat, cholesky_L_of_cov, log_det_cov)`.
+// @method: lm-laplace-mode
 pub(crate) fn find_mode_and_covariance(
     eval: &SubModelEvaluator,
 ) -> Result<(Vec<f64>, f64, DMatrix<f64>, f64)> {

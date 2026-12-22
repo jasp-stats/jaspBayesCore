@@ -240,6 +240,7 @@ fn log_t_interval(a: f64, b: f64, loc: f64, sc: f64, df: f64) -> f64 {
 
 /// Compute Bayesian equivalence t-test Bayes factors from sufficient statistics
 /// for equivalence interval `[lower, upper]` on standardized effect size `delta`.
+// @method: equivalence-ttest-bf
 pub fn equivalence_ttest_bf_from_stat(
     t: f64,
     n1: usize,

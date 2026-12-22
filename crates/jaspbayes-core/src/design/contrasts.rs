@@ -15,6 +15,7 @@ use crate::error::{BfError, Result};
 /// Because the Rouder et al. (2012) isotropic g-prior `N(0, g * sigma^2 * I)` is
 /// orthogonally invariant, any orthonormal basis of the sum-to-zero subspace yields
 /// the exact same Bayes factor and full-level posterior distribution.
+// @method: design-orthonormal-contrasts
 pub fn orthonormal_sum_to_zero(a: usize) -> DMatrix<f64> {
     assert!(a >= 2, "Factor must have at least 2 levels");
     let mut q = DMatrix::zeros(a, a - 1);
@@ -89,6 +90,7 @@ pub struct RandomGrouping {
 }
 
 /// Build the raw design matrix block and metadata for a single `Term`.
+// @method: design-term-block
 pub fn build_term_block(
     data: &DataTable,
     term: &Term,

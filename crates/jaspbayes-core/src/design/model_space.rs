@@ -20,6 +20,7 @@ pub struct CandidateModel {
 ///
 /// If `enforce_marginality` is true, a model containing an interaction `A:B` is only
 /// valid if it also contains all lower-order subsets present in `all_terms` (e.g., `A` and `B`).
+// @method: design-enumerate-models
 pub fn enumerate_models(
     all_terms: &[Term],
     nuisance_flags: &[bool],

@@ -231,6 +231,7 @@ impl SchurPsdCache {
     /// Compute the PSD difference `Delta = Xtx^{-1} - (Xtx + diag(e^{-u}))^{-1}` without
     /// cancellation or overflow for ALL `u in [-700, 700]`, via
     /// `Delta = M D (C^2 + D M D)^{-1} D M` where `c_i = sigmoid(u_i)^{1/2}`, `d_i = sigmoid(-u_i)^{1/2}`.
+    // @method: lm-schur-psd-delta
     pub(crate) fn compute_dense_delta(x_inv: &DMatrix<f64>, group_u: &[f64]) -> Option<DMatrix<f64>> {
         let k = group_u.len();
         let mut c = vec![0.0; k];
@@ -404,6 +405,7 @@ impl SubModelEvaluator {
     }
 
     /// Evaluate `log h(exp(u)) + sum_i log p_prior(u_i)` (the full unnormalized log-integrand in `u = log(g)`).
+    // @method: lm-log-target
     #[inline]
     pub fn log_target(&self, u: &[f64]) -> f64 {
         let lh = self.log_h_from_log_g(u);
@@ -419,6 +421,7 @@ impl SubModelEvaluator {
 
     /// O(p) exact evaluation for 1-block models via precomputed eigenvalues, with
     /// positive-sum `1 - R^2(g)` and overflow-safe `ln(1 + g*lam)`.
+    // @method: lm-eval-eigen-1d
     #[inline]
     fn eval_eigen_1d(&self, eig: &Eigen1DPlan, u: f64) -> f64 {
         if !(-700.0..=700.0).contains(&u) {
@@ -457,6 +460,7 @@ impl SubModelEvaluator {
     /// Exact `O(M * k^3 + p_f^3)` evaluation via pattern-collapsed Schur complement on
     /// block-diagonal random effects (`M = 1` for balanced RM-ANOVA of ANY `N`!), using
     /// cancellation-free PSD decomposition of `S_K` so `u_R` stays exact up to `±700`.
+    // @method: lm-eval-schur
     pub fn eval_schur(&self, schur: &SchurRandomPlan, u: &[f64]) -> f64 {
         if u.iter().any(|&ui| !(-700.0..=700.0).contains(&ui)) {
             return f64::NEG_INFINITY;
@@ -726,6 +730,7 @@ impl SubModelEvaluator {
 
     /// General dense Cholesky evaluation of `log h(exp(u))`, with cancellation-free
     /// positive-sum `1 - R^2(g) = (rss_ols + diff^T X'X diff + beta^T D_g^{-1} beta) / y_ss`.
+    // @method: lm-eval-dense
     pub fn eval_dense(&self, u: &[f64]) -> f64 {
         if u.iter().any(|&ui| !(-700.0..=700.0).contains(&ui)) {
             return f64::NEG_INFINITY;
