@@ -6,13 +6,15 @@
 
 use std::f64::consts::{LN_2, PI};
 
+use statrs::function::gamma::ln_gamma;
+
 use crate::error::{BfError, Result};
 use crate::math::quad::{
-    quad_finite, quad_log_inf, quad_log_semi_inf_lower, quad_log_semi_inf_upper,
+    quad_log_finite, quad_log_inf, quad_log_semi_inf_lower, quad_log_semi_inf_upper,
 };
 use crate::math::special::{
-    cauchy_cdf, log1mexp, log_dcauchy, log_dnct, log_dnorm, log_dt, log_dt_scaled, log_norm_cdf,
-    log_norm_sf, log_pbeta, norm_cdf, t_cdf,
+    log1mexp, log_dcauchy, log_dnct, log_dnorm, log_dt, log_dt_scaled, log_norm_cdf, log_norm_sf,
+    log_pbeta_pair, logsumexp,
 };
 use crate::ttest::{Alternative, EffectSizePrior, PosteriorCurve, PosteriorSummary, TTestResult};
 
@@ -48,69 +50,8 @@ pub(crate) fn log_prior_density(delta: f64, prior: EffectSizePrior) -> f64 {
     }
 }
 
-/// Prior CDF `P(delta <= x)` under the untruncated prior (kept for `equivalence.rs`).
-pub(crate) fn prior_cdf_at(x: f64, prior: EffectSizePrior) -> f64 {
-    if x.is_infinite() {
-        return if x.is_sign_positive() { 1.0 } else { 0.0 };
-    }
-    match prior {
-        EffectSizePrior::DefaultCauchy { rscale } => cauchy_cdf(x, 0.0, rscale),
-        EffectSizePrior::InformedCauchy { location, scale } => cauchy_cdf(x, location, scale),
-        EffectSizePrior::InformedT {
-            location,
-            scale,
-            df,
-        } => t_cdf((x - location) / scale, df),
-        EffectSizePrior::InformedNormal { mean, sd } => norm_cdf(x, mean, sd),
-    }
-}
-
-/// Evaluate untruncated posterior density `p(delta | t)` given precomputed `log_marg_h1` (for `equivalence.rs`).
 #[inline]
-pub(crate) fn posterior_pdf_untruncated(
-    delta: f64,
-    t: f64,
-    n_eff: f64,
-    df: f64,
-    prior: EffectSizePrior,
-    log_marg_h1: f64,
-) -> f64 {
-    let lp = log_dnct(t, df, n_eff.sqrt() * delta) + log_prior_density(delta, prior) - log_marg_h1;
-    if lp < -740.0 || !lp.is_finite() {
-        0.0
-    } else {
-        lp.exp()
-    }
-}
-
-/// Exact untruncated posterior CDF `P(delta <= x | t)` computed via log-space quadrature (for `equivalence.rs`).
-pub(crate) fn posterior_cdf_untruncated(
-    x: f64,
-    t: f64,
-    n_eff: f64,
-    df: f64,
-    prior: EffectSizePrior,
-    log_marg_h1: f64,
-) -> f64 {
-    if x.is_infinite() {
-        return if x.is_sign_positive() { 1.0 } else { 0.0 };
-    }
-    let (d_mode, d_scale) = constrained_mode_and_scale(t, n_eff, df, prior, Alternative::TwoSided);
-    constrained_posterior_cdf(
-        x,
-        t,
-        n_eff,
-        df,
-        prior,
-        Alternative::TwoSided,
-        log_marg_h1,
-        d_mode,
-        d_scale,
-    )
-}
-
-#[inline]
-fn prior_location(prior: EffectSizePrior) -> f64 {
+pub(crate) fn prior_location(prior: EffectSizePrior) -> f64 {
     match prior {
         EffectSizePrior::DefaultCauchy { .. } => 0.0,
         EffectSizePrior::InformedCauchy { location, .. }
@@ -119,8 +60,248 @@ fn prior_location(prior: EffectSizePrior) -> f64 {
     }
 }
 
+#[inline]
+pub(crate) fn prior_scale(prior: EffectSizePrior) -> f64 {
+    match prior {
+        EffectSizePrior::DefaultCauchy { rscale } => rscale,
+        EffectSizePrior::InformedCauchy { scale, .. }
+        | EffectSizePrior::InformedT { scale, .. } => scale,
+        EffectSizePrior::InformedNormal { sd, .. } => sd,
+    }
+}
+
+/// Overflow-safe upper tail log-probability `ln P(T_df > z_abs)` for `z_abs >= 0`.
+pub(crate) fn log_t_upper_tail(z_abs: f64, df: f64) -> f64 {
+    if z_abs <= 0.0 {
+        return -LN_2;
+    }
+    let x = if z_abs > 1e100 {
+        (df / z_abs) / z_abs
+    } else {
+        df / (df + z_abs * z_abs)
+    };
+    if x > 0.0 && x.is_finite() {
+        let y = if z_abs > 1e100 {
+            1.0
+        } else {
+            (z_abs * z_abs) / (df + z_abs * z_abs)
+        };
+        let lp = log_pbeta_pair(x, y, 0.5 * df, 0.5);
+        if lp.is_finite() {
+            return -LN_2 + lp;
+        }
+    }
+    // Exact power-law tail asymptote when df / z^2 underflows IEEE-754 subnormals:
+    // P(T_df > z) ~ Gamma((df+1)/2) / (sqrt(pi) * Gamma(df/2) * df) * (df / z^2)^(df/2)
+    ln_gamma(0.5 * (df + 1.0)) - ln_gamma(0.5 * df) - 0.5 * PI.ln() - df.ln()
+        + 0.5 * df * (df.ln() - 2.0 * z_abs.ln())
+}
+
+/// Multi-mode log-space integrator over any interval `[a, b]` (`-inf <= a < b <= +inf`),
+/// explicitly scanning around both data mode `delta_hat` and sharp/far prior mode `(p_loc, p_scale)`.
+pub(crate) fn integrate_log_delta_interval<F: Fn(f64) -> f64>(
+    log_f: F,
+    a: f64,
+    b: f64,
+    delta_hat: f64,
+    data_scale: f64,
+    p_loc: f64,
+    p_scale: f64,
+    eps_rel: f64,
+    max_subdivisions: usize,
+) -> (f64, f64) {
+    if a >= b {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+
+    // Collect compact candidate scan points inside (a, b) covering BOTH data mode and prior mode
+    let mut grid: Vec<f64> = Vec::with_capacity(24);
+    let mut push_in = |x: f64| {
+        if x.is_finite() && x > a && x < b {
+            grid.push(x);
+        }
+    };
+    let same_region = (delta_hat - p_loc).abs() <= 2.5 * (data_scale + p_scale);
+    let offsets: &[f64] = if same_region {
+        &[-6.0, -2.0, -0.5, 0.5, 2.0, 6.0]
+    } else {
+        &[-8.0, -2.5, -0.7, 0.7, 2.5, 8.0]
+    };
+    push_in(delta_hat);
+    let sd = data_scale.max(1e-6);
+    for &m in offsets {
+        push_in(delta_hat + m * sd);
+    }
+    if !same_region || (p_scale < 0.25 * data_scale) {
+        push_in(p_loc);
+        let sp = p_scale.max(1e-6);
+        for &m in offsets {
+            push_in(p_loc + m * sp);
+        }
+        if delta_hat.is_finite() && p_loc.is_finite() {
+            for &w in &[0.25, 0.5, 0.75] {
+                push_in(w * delta_hat + (1.0 - w) * p_loc);
+            }
+        }
+    } else {
+        push_in(p_loc);
+    }
+    if a.is_finite() && b.is_finite() {
+        let span = b - a;
+        for &frac in &[0.1, 0.5, 0.9] {
+            push_in(a + frac * span);
+        }
+    } else if a.is_finite() {
+        for &step in &[1e-3, 0.1, 1.0, 8.0] {
+            push_in(a + step * data_scale.min(p_scale).max(1e-3));
+        }
+    } else if b.is_finite() {
+        for &step in &[1e-3, 0.1, 1.0, 8.0] {
+            push_in(b - step * data_scale.min(p_scale).max(1e-3));
+        }
+    }
+    grid.sort_by(|x, y| x.total_cmp(y));
+    grid.dedup_by(|x, y| (*x - *y).abs() <= 1e-6 * (1.0 + x.abs()));
+
+    // Detect distinct local maxima inside (a, b) and refine each via golden section
+    let vals: Vec<f64> = grid.iter().map(|&x| log_f(x)).collect();
+    let mut modes: Vec<(f64, f64)> = Vec::new();
+    for i in 0..grid.len() {
+        let vi = vals[i];
+        if !vi.is_finite() {
+            continue;
+        }
+        let left_ok = i == 0 || !vals[i - 1].is_finite() || vi >= vals[i - 1];
+        let right_ok = i + 1 == grid.len() || !vals[i + 1].is_finite() || vi >= vals[i + 1];
+        if left_ok && right_ok {
+            let mut lo = if i > 0 {
+                grid[i - 1]
+            } else if a.is_finite() {
+                a
+            } else {
+                grid[i] - 2.0 * data_scale.min(p_scale).max(1e-3)
+            };
+            let mut hi = if i + 1 < grid.len() {
+                grid[i + 1]
+            } else if b.is_finite() {
+                b
+            } else {
+                grid[i] + 2.0 * data_scale.min(p_scale).max(1e-3)
+            };
+            const INV_PHI: f64 = 0.618_033_988_749_894_9;
+            let mut c = hi - INV_PHI * (hi - lo);
+            let mut d = lo + INV_PHI * (hi - lo);
+            let mut fc = log_f(c);
+            let mut fd = log_f(d);
+            for _ in 0..16 {
+                if (hi - lo) <= 1e-4 * (1.0 + lo.abs() + hi.abs()) {
+                    break;
+                }
+                if fc >= fd {
+                    hi = d;
+                    d = c;
+                    fd = fc;
+                    c = hi - INV_PHI * (hi - lo);
+                    fc = log_f(c);
+                } else {
+                    lo = c;
+                    c = d;
+                    fc = fd;
+                    d = lo + INV_PHI * (hi - lo);
+                    fd = log_f(d);
+                }
+            }
+            let xm = 0.5 * (lo + hi);
+            let fm = log_f(xm);
+            if fm.is_finite()
+                && !modes
+                    .iter()
+                    .any(|&(px, _)| (px - xm).abs() <= 1e-3 * data_scale.min(p_scale).max(1e-4))
+            {
+                modes.push((xm, fm));
+            }
+        }
+    }
+
+    // Keep modes within 45 log-units of the highest mode (up to 3 distinct peaks)
+    modes.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let best_v = modes.first().map(|&(_, v)| v).unwrap_or(f64::NEG_INFINITY);
+    modes.retain(|&(_, v)| v.is_finite() && (best_v - v) < 45.0);
+    modes.truncate(3);
+    modes.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let local_sc = data_scale.min(p_scale).clamp(1e-5, 2.0);
+    let hints: Vec<f64> = {
+        let mut h: Vec<f64> = modes.iter().map(|&(x, _)| x).collect();
+        if delta_hat.is_finite() && delta_hat >= a && delta_hat <= b {
+            h.push(delta_hat);
+        }
+        if p_loc.is_finite() && p_loc >= a && p_loc <= b {
+            h.push(p_loc);
+        }
+        h
+    };
+    let finite_hints: Vec<(f64, f64)> = hints.iter().map(|&x| (x, local_sc)).collect();
+
+    // Finite interval [a, b]
+    if a.is_finite() && b.is_finite() {
+        return quad_log_finite(&log_f, a, b, &finite_hints, eps_rel, max_subdivisions);
+    }
+
+    // If <= 1 mode, dispatch directly to semi-inf / full-line integrator with sharp local scale
+    if modes.len() <= 1 {
+        if a.is_infinite() && b.is_infinite() {
+            let center = modes.first().map(|&(x, _)| x).unwrap_or(delta_hat);
+            let sc = data_scale.min(p_scale).clamp(1e-4, 2.0);
+            return quad_log_inf(&log_f, center, sc, eps_rel, max_subdivisions);
+        } else if a.is_infinite() {
+            return quad_log_semi_inf_lower(&log_f, b, &hints, eps_rel, max_subdivisions);
+        } else {
+            return quad_log_semi_inf_upper(&log_f, a, &hints, eps_rel, max_subdivisions);
+        }
+    }
+
+    // Multi-modal: split at midpoints between adjacent modes and combine in log-space!
+    let mut splits: Vec<f64> = Vec::with_capacity(modes.len() + 1);
+    splits.push(a);
+    for w in modes.windows(2) {
+        splits.push(0.5 * (w[0].0 + w[1].0));
+    }
+    splits.push(b);
+
+    let mut log_parts = Vec::with_capacity(modes.len());
+    let mut err_parts = Vec::with_capacity(modes.len());
+    for (idx, seg) in splits.windows(2).enumerate() {
+        let (lo, hi) = (seg[0], seg[1]);
+        let mh = [modes[idx].0];
+        let (lv, ev) = if lo.is_infinite() && hi.is_finite() {
+            quad_log_semi_inf_lower(&log_f, hi, &mh, eps_rel, max_subdivisions)
+        } else if lo.is_finite() && hi.is_infinite() {
+            quad_log_semi_inf_upper(&log_f, lo, &mh, eps_rel, max_subdivisions)
+        } else {
+            quad_log_finite(&log_f, lo, hi, &[(modes[idx].0, local_sc)], eps_rel, max_subdivisions)
+        };
+        if lv.is_finite() {
+            log_parts.push(lv);
+            err_parts.push(ev);
+        }
+    }
+    if log_parts.is_empty() {
+        return (f64::NEG_INFINITY, f64::NAN);
+    }
+    let total = logsumexp(&log_parts);
+    let mut rel_err = 0.0;
+    for (&lv, &ev) in log_parts.iter().zip(err_parts.iter()) {
+        let w = (lv - total).exp();
+        if ev.is_finite() {
+            rel_err += w * ev.abs();
+        }
+    }
+    (total, rel_err)
+}
+
 /// Exact log-space half-space prior mass `ln P(delta <= 0)` (`Less`) or `ln P(delta > 0)` (`Greater`)
-/// with zero cancellation or 1e-300 probability clamping.
+/// with zero cancellation, zero overflow for huge `|location/scale|`, and zero `1e-300` clamping.
 pub(crate) fn log_prior_half_mass(prior: EffectSizePrior, alternative: Alternative) -> f64 {
     match alternative {
         Alternative::TwoSided => 0.0,
@@ -144,8 +325,7 @@ pub(crate) fn log_prior_half_mass(prior: EffectSizePrior, alternative: Alternati
                 if z == 0.0 {
                     -LN_2
                 } else {
-                    let x = df / (df + z * z);
-                    let log_tail = -LN_2 + log_pbeta(x, 0.5 * df, 0.5);
+                    let log_tail = log_t_upper_tail(z.abs(), df);
                     if z < 0.0 {
                         log_tail
                     } else if log_tail < 0.0 {
@@ -177,8 +357,7 @@ pub(crate) fn log_prior_half_mass(prior: EffectSizePrior, alternative: Alternati
                 if z == 0.0 {
                     -LN_2
                 } else {
-                    let x = df / (df + z * z);
-                    let log_tail = -LN_2 + log_pbeta(x, 0.5 * df, 0.5);
+                    let log_tail = log_t_upper_tail(z.abs(), df);
                     if z > 0.0 {
                         log_tail
                     } else if log_tail < 0.0 {
@@ -200,10 +379,14 @@ fn compute_log_marginal_and_bf(
     df: f64,
     prior: EffectSizePrior,
     alternative: Alternative,
-) -> (f64, f64, f64) {
+) -> Result<(f64, f64, f64)> {
     let sqrt_n = n_eff.sqrt();
     let log_denom_h0 = log_dt(t, df);
     let log_f = |delta: f64| log_dnct(t, df, sqrt_n * delta) + log_prior_density(delta, prior);
+    let delta_hat = t / sqrt_n;
+    let data_scale = (1.0 / sqrt_n).max(1e-5);
+    let p_loc = prior_location(prior);
+    let p_scale = prior_scale(prior);
 
     if alternative == Alternative::TwoSided {
         let (log_num, rel_err) = match prior {
@@ -214,25 +397,51 @@ fn compute_log_marginal_and_bf(
                     -s.ln() + log_dnct(t / s, df, (n_eff / (1.0 + n_eff * g)).sqrt() * mean);
                 (log_num, 1e-12)
             }
-            _ => {
-                let delta_hat = t / sqrt_n;
-                let scale = (1.0 / sqrt_n).max(0.25);
-                quad_log_inf(log_f, delta_hat, scale, 1e-9, 256)
-            }
+            _ => integrate_log_delta_interval(
+                log_f,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                delta_hat,
+                data_scale,
+                p_loc,
+                p_scale,
+                1e-9,
+                256,
+            ),
         };
-        return (log_num - log_denom_h0, log_num, rel_err);
+        if !log_num.is_finite() {
+            return Err(BfError::Numerical(format!(
+                "Informed two-sided t-test integration failed (t={t}, n_eff={n_eff})"
+            )));
+        }
+        return Ok((log_num - log_denom_h0, log_num, rel_err));
     }
 
     // Direct log-space half-space integration over [0, +inf) or (-inf, 0]
-    let hints = [t / sqrt_n, prior_location(prior)];
-    let (log_num_half, rel_err) = match alternative {
-        Alternative::Greater => quad_log_semi_inf_upper(log_f, 0.0, &hints, 1e-9, 256),
-        Alternative::Less => quad_log_semi_inf_lower(log_f, 0.0, &hints, 1e-9, 256),
+    let (a, b) = match alternative {
+        Alternative::Greater => (0.0, f64::INFINITY),
+        Alternative::Less => (f64::NEG_INFINITY, 0.0),
         Alternative::TwoSided => unreachable!(),
     };
+    let (log_num_half, rel_err) = integrate_log_delta_interval(
+        log_f,
+        a,
+        b,
+        delta_hat,
+        data_scale,
+        p_loc,
+        p_scale,
+        1e-9,
+        256,
+    );
     let log_prior_half = log_prior_half_mass(prior, alternative);
     let log_bf_dir = (log_num_half - log_prior_half) - log_denom_h0;
-    (log_bf_dir, log_num_half, rel_err)
+    if !log_num_half.is_finite() || !log_bf_dir.is_finite() {
+        return Err(BfError::Numerical(format!(
+            "Informed one-sided t-test integration failed (t={t}, n_eff={n_eff}, log_num_half={log_num_half})"
+        )));
+    }
+    Ok((log_bf_dir, log_num_half, rel_err))
 }
 
 pub(crate) fn validate_prior(prior: EffectSizePrior) -> Result<()> {
@@ -278,7 +487,7 @@ pub fn informed_ttest_bf_from_stat(
     validate_prior(prior)?;
     let (n_eff, df) = eff_n_and_df(n1, n2_opt)?;
     let (log_bf10, _log_marg, rel_err) =
-        compute_log_marginal_and_bf(t, n_eff, df, prior, alternative);
+        compute_log_marginal_and_bf(t, n_eff, df, prior, alternative)?;
 
     Ok(TTestResult {
         log_bf10,
@@ -303,6 +512,8 @@ fn constrained_mode_and_scale(
     let log_f = |d: f64| log_dnct(t, df, sqrt_n * d) + log_prior_density(d, prior);
     let d_hat = t / sqrt_n;
     let p_loc = prior_location(prior);
+    let p_sc = prior_scale(prior);
+    let d_sc = (1.0 / sqrt_n).max(1e-5);
 
     let clamp_domain = |d: f64| -> f64 {
         match alternative {
@@ -313,6 +524,10 @@ fn constrained_mode_and_scale(
     };
 
     let mut cands = vec![0.0, clamp_domain(d_hat), clamp_domain(p_loc)];
+    for &mult in &[-3.0, -1.0, 1.0, 3.0] {
+        cands.push(clamp_domain(d_hat + mult * d_sc));
+        cands.push(clamp_domain(p_loc + mult * p_sc));
+    }
     let signs: &[f64] = match alternative {
         Alternative::Greater => &[1.0],
         Alternative::Less => &[-1.0],
@@ -330,24 +545,24 @@ fn constrained_mode_and_scale(
     let mut best_y = log_f(best_x);
     for &cx in &cands {
         let cy = log_f(cx);
-        if cy.is_finite() && cy > best_y {
+        if cy.is_finite() && (!best_y.is_finite() || cy > best_y) {
             best_y = cy;
             best_x = cx;
         }
     }
 
     // Golden section polish in neighborhood around best_x within constrained domain
-    let span0 = (best_x.abs() * 0.5).max(0.5);
-    let mut lo = clamp_domain(best_x - span0);
-    let mut hi = clamp_domain(best_x + span0);
+    let span0 = d_sc.min(p_sc).max(best_x.abs() * 0.25).max(1e-3);
+    let mut lo = clamp_domain(best_x - 2.0 * span0);
+    let mut hi = clamp_domain(best_x + 2.0 * span0);
     if hi > lo {
         const INV_PHI: f64 = 0.618_033_988_749_894_9;
         let mut c = hi - INV_PHI * (hi - lo);
         let mut d = lo + INV_PHI * (hi - lo);
         let mut fc = log_f(c);
         let mut fd = log_f(d);
-        for _ in 0..40 {
-            if (hi - lo) < 1e-9 {
+        for _ in 0..45 {
+            if (hi - lo) < 1e-10 * (1.0 + best_x.abs()) {
                 break;
             }
             if fc > fd {
@@ -372,9 +587,10 @@ fn constrained_mode_and_scale(
         }
     }
 
-    // Estimate characteristic width (curvature inside domain or slope away from boundary at 0)
-    let mut scale = (1.0 / sqrt_n).max(1e-5);
-    let h = 1e-4_f64.min((best_x.abs() * 0.1).max(1e-5));
+    // Estimate characteristic width without FD cancellation at huge |best_y|
+    let mut scale = d_sc.min(p_sc).max(1e-6);
+    let h = (scale * 1e-2 * (1.0 + best_y.abs().powf(0.25)))
+        .clamp(1e-6, (best_x.abs() * 0.1).max(1e-2));
     if (alternative == Alternative::Greater && best_x <= 1e-7)
         || (alternative == Alternative::Less && best_x >= -1e-7)
     {
@@ -418,6 +634,12 @@ fn constrained_posterior_cdf(
     let p_loc = prior_location(prior);
     let hints = [d_mode, t / sqrt_n, p_loc];
 
+    let finite_hints = [
+        (d_mode, d_scale),
+        (t / sqrt_n, (1.0 / sqrt_n).max(1e-5)),
+        (p_loc, prior_scale(prior)),
+    ];
+
     match alternative {
         Alternative::TwoSided => {
             if x <= d_mode {
@@ -433,30 +655,11 @@ fn constrained_posterior_cdf(
                 return 0.0;
             }
             if x <= d_mode + 2.0 * d_scale {
-                // Local finite integration on [0, x] avoids cancellation near boundary 0
-                let mut peak = log_f(0.0).max(log_f(x)).max(log_f(0.5 * x));
-                if d_mode > 0.0 && d_mode < x {
-                    peak = peak.max(log_f(d_mode));
-                }
-                let res = quad_finite(
-                    |u| {
-                        let diff = log_f(u) - peak;
-                        if diff < -740.0 || !diff.is_finite() {
-                            0.0
-                        } else {
-                            diff.exp()
-                        }
-                    },
-                    0.0,
-                    x,
-                    0.0,
-                    1e-10,
-                    128,
-                );
-                if res.value <= 0.0 {
-                    0.0
+                let (li, _) = quad_log_finite(log_f, 0.0, x, &finite_hints, 1e-10, 128);
+                if li.is_finite() {
+                    (li - log_norm).exp().clamp(0.0, 1.0)
                 } else {
-                    (peak - log_norm + res.value.ln()).exp().clamp(0.0, 1.0)
+                    0.0
                 }
             } else {
                 let (ui, _) = quad_log_semi_inf_upper(log_f, x, &hints, 1e-10, 128);
@@ -468,29 +671,11 @@ fn constrained_posterior_cdf(
                 return 1.0;
             }
             if x >= d_mode - 2.0 * d_scale {
-                let mut peak = log_f(0.0).max(log_f(x)).max(log_f(0.5 * x));
-                if d_mode < 0.0 && d_mode > x {
-                    peak = peak.max(log_f(d_mode));
-                }
-                let res = quad_finite(
-                    |u| {
-                        let diff = log_f(u) - peak;
-                        if diff < -740.0 || !diff.is_finite() {
-                            0.0
-                        } else {
-                            diff.exp()
-                        }
-                    },
-                    x,
-                    0.0,
-                    0.0,
-                    1e-10,
-                    128,
-                );
-                if res.value <= 0.0 {
-                    1.0
+                let (ui, _) = quad_log_finite(log_f, x, 0.0, &finite_hints, 1e-10, 128);
+                if ui.is_finite() {
+                    (1.0 - (ui - log_norm).exp()).clamp(0.0, 1.0)
                 } else {
-                    (1.0 - (peak - log_norm + res.value.ln()).exp()).clamp(0.0, 1.0)
+                    1.0
                 }
             } else {
                 let (li, _) = quad_log_semi_inf_lower(log_f, x, &hints, 1e-10, 128);
@@ -530,14 +715,20 @@ fn posterior_summary_from_precomputed(
 
         if alternative != Alternative::Greater {
             let mut step = d_scale.max(1e-5);
-            while cdf_at(lo) > target_q && lo > -1e4 {
+            for _ in 0..80 {
+                if cdf_at(lo) <= target_q || lo <= -1e12 {
+                    break;
+                }
                 lo -= 4.0 * step.max(lo.abs() * 0.5);
                 step *= 2.0;
             }
         }
         if alternative != Alternative::Less {
             let mut step = d_scale.max(1e-5);
-            while cdf_at(hi) < target_q && hi < 1e4 {
+            for _ in 0..80 {
+                if cdf_at(hi) >= target_q || hi >= 1e12 {
+                    break;
+                }
                 hi += 4.0 * step.max(hi.abs() * 0.5);
                 step *= 2.0;
             }
@@ -584,7 +775,8 @@ pub fn informed_posterior_summary(
         return Err(BfError::InvalidInput("ci_level must be in (0, 1)".into()));
     }
     let (n_eff, df) = eff_n_and_df(n1, n2_opt)?;
-    let (_log_bf, log_norm, _rel) = compute_log_marginal_and_bf(t, n_eff, df, prior, alternative);
+    let (_log_bf, log_norm, _rel) =
+        compute_log_marginal_and_bf(t, n_eff, df, prior, alternative)?;
     let (d_mode, d_scale) = constrained_mode_and_scale(t, n_eff, df, prior, alternative);
     Ok(posterior_summary_from_precomputed(
         t,
@@ -624,7 +816,7 @@ pub fn informed_posterior_curve(
     let (n_eff, df) = eff_n_and_df(n1, n2_opt)?;
     let sqrt_n = n_eff.sqrt();
     let (_log_bf, log_norm_post, _rel) =
-        compute_log_marginal_and_bf(t, n_eff, df, prior, alternative);
+        compute_log_marginal_and_bf(t, n_eff, df, prior, alternative)?;
     let log_prior_norm = log_prior_half_mass(prior, alternative);
     let (d_mode, d_scale) = constrained_mode_and_scale(t, n_eff, df, prior, alternative);
 

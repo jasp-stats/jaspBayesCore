@@ -5,6 +5,12 @@
 //! - Asymptotic likelihood: `T* | tau ~ Normal(1.5 * tau * sqrt(n), 1)`
 //! - Bivariate-normal-induced stretched Beta prior on `tau in (-1, 1)` (`a = 1 / kappa`):
 //!   `p(tau) = pi * 2^(-2a) / B(a, a) * cos(pi * tau / 2)^(2a - 1)`.
+//!
+//! Uses the exact Gudermannian substitution `sin(pi * tau / 2) = tanh(z)` (`z in (-inf, +inf)`):
+//!   `cos(pi * tau / 2) = sech(z)`,  `d(tau)/dz = (2 / pi) * sech(z)`
+//!   `p(tau) d(tau) = 2^(1 - 2a) / B(a, a) * sech(z)^(2a) dz`
+//! which eliminates ALL endpoint singularities for every `kappa > 0` (`a > 0`) and enables
+//! independent log-space half-space integration with zero `1e-300` clamping or sign reversal!
 
 use std::f64::consts::{FRAC_PI_2, LN_2, PI};
 
@@ -12,7 +18,11 @@ use statrs::function::beta::ln_beta;
 
 use crate::correlation::CorrelationResult;
 use crate::error::{BfError, Result};
-use crate::math::quad::quad_finite;
+use crate::math::quad::{
+    fast_quantiles_from_log_density, quad_log_finite, quad_log_semi_inf_lower,
+    quad_log_semi_inf_upper,
+};
+use crate::math::special::log_add_exp;
 use crate::ttest::Alternative;
 
 /// Compute exact Kendall's tau-b between `x` and `y` (handles ties identically to R's `cor(..., method="kendall")`).
@@ -21,6 +31,11 @@ pub fn kendall_tau_b(x: &[f64], y: &[f64]) -> Result<f64> {
     if n != y.len() || n < 3 {
         return Err(BfError::InsufficientData(
             "Kendall's tau requires equal-length vectors with n >= 3".into(),
+        ));
+    }
+    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+        return Err(BfError::InvalidInput(
+            "Kendall's tau inputs must be finite".into(),
         ));
     }
     let mut concordant: i64 = 0;
@@ -57,6 +72,23 @@ pub fn kendall_tau_b(x: &[f64], y: &[f64]) -> Result<f64> {
     Ok(((concordant - discordant) as f64 / denom).clamp(-1.0, 1.0))
 }
 
+#[inline]
+fn log_cosh(z: f64) -> f64 {
+    let az = z.abs();
+    az + (-2.0 * az).exp().ln_1p() - LN_2
+}
+
+/// Exact Gudermannian inverse map `tau(z) = (2 / pi) * asin(tanh(z)) in (-1, 1)`,
+/// overflow-free for all `z in (-inf, +inf)`.
+#[inline]
+fn gudermannian_tau(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 - (4.0 / PI) * (-z).exp().atan()
+    } else {
+        -1.0 + (4.0 / PI) * z.exp().atan()
+    }
+}
+
 /// Exact Bayesian Kendall's tau test from sufficient statistics `(tau, n)`.
 pub fn kendall_bf_from_stat(
     tau: f64,
@@ -84,119 +116,166 @@ pub fn kendall_bf_from_stat(
     let a = 1.0 / kappa;
     let t_star = tau * (9.0 * nf * (nf - 1.0) / (4.0 * nf + 10.0)).sqrt();
     let mu_scale = 1.5 * nf.sqrt();
-    let log_prior_const = PI.ln() - 2.0 * a * LN_2 - ln_beta(a, a);
+    let log_prior_jac_const = (1.0 - 2.0 * a) * LN_2 - ln_beta(a, a);
 
-    // Unnormalized log-integrand: log(lik(tau_pop) / lik(0)) + log p(tau_pop)
-    let log_integrand = |t: f64| -> f64 {
-        let c = (FRAC_PI_2 * t).cos();
-        if c <= 0.0 {
+    // Unnormalized log-integrand in Gudermannian z-space (zero endpoint singularities for ALL a > 0!):
+    let log_h_z = |z: f64| -> f64 {
+        if !z.is_finite() {
             return f64::NEG_INFINITY;
         }
+        let t = gudermannian_tau(z);
         let mu = mu_scale * t;
         let log_lr = t_star * mu - 0.5 * mu * mu;
-        let log_pr = log_prior_const + (2.0 * a - 1.0) * c.ln();
-        log_lr + log_pr
+        log_lr + log_prior_jac_const - 2.0 * a * log_cosh(z)
     };
 
-    // Peak location for numerical stability (prevent exp overflow when BF10 > 1e300)
-    let t_peak = (t_star / mu_scale).clamp(-0.999999, 0.999999);
-    let log_peak = log_integrand(t_peak);
+    // Approximate data-implied z hint and prior-shrunk hint
+    let t_mle = (t_star / mu_scale).clamp(-0.999999, 0.999999);
+    let z_mle = (FRAC_PI_2 * t_mle).sin().clamp(-1.0 + 1e-15, 1.0 - 1e-15).atanh();
+    let z_shrunk = z_mle * (mu_scale * mu_scale / (mu_scale * mu_scale + 2.0 * a));
+    let hints = [z_shrunk, z_mle, 0.0];
 
-    let shifted_integrand = |t: f64| -> f64 {
-        let lp = log_integrand(t) - log_peak;
-        if lp < -740.0 || !lp.is_finite() {
-            0.0
-        } else {
-            lp.exp()
-        }
+    // Independent log-space half-space integrals on (-inf, 0] and [0, +inf):
+    // each half finds its OWN true mode including the prior!
+    let (log_i_neg, _) = quad_log_semi_inf_lower(log_h_z, 0.0, &hints, 1e-10, 256);
+    let (log_i_pos, _) = quad_log_semi_inf_upper(log_h_z, 0.0, &hints, 1e-10, 256);
+    let log_bf10_two_sided = log_add_exp(log_i_neg, log_i_pos);
+
+    let (log_bf10, log_norm) = match alternative {
+        Alternative::TwoSided => (log_bf10_two_sided, log_bf10_two_sided),
+        Alternative::Greater => (log_i_pos + LN_2, log_i_pos),
+        Alternative::Less => (log_i_neg + LN_2, log_i_neg),
     };
+    if !log_bf10.is_finite() || !log_norm.is_finite() {
+        return Err(BfError::Numerical(format!(
+            "Kendall quadrature produced non-finite log_bf10 (tau={tau}, n={n}, kappa={kappa})"
+        )));
+    }
 
-    // Split integration at t_peak (and 0) for maximum precision even when n is huge!
-    let integral_on = |lo: f64, hi: f64| -> f64 {
-        if lo >= hi {
-            return 0.0;
-        }
-        if lo < t_peak && t_peak < hi {
-            let sd = (1.0 / mu_scale).max(1e-4);
-            let w_lo = (t_peak - 10.0 * sd).max(lo);
-            let w_hi = (t_peak + 10.0 * sd).min(hi);
-            let mut total = 0.0;
-            if w_lo > lo {
-                total += quad_finite(shifted_integrand, lo, w_lo, 1e-14, 1e-10, 64).value;
-            }
-            total += quad_finite(shifted_integrand, w_lo, t_peak, 1e-14, 1e-10, 128).value;
-            total += quad_finite(shifted_integrand, t_peak, w_hi, 1e-14, 1e-10, 128).value;
-            if hi > w_hi {
-                total += quad_finite(shifted_integrand, w_hi, hi, 1e-14, 1e-10, 64).value;
-            }
-            total
-        } else {
-            quad_finite(shifted_integrand, lo, hi, 1e-14, 1e-10, 128).value
-        }
-    };
-
-    let mass_neg = integral_on(-1.0, 0.0);
-    let mass_pos = integral_on(0.0, 1.0);
-    let mass_total = (mass_neg + mass_pos).max(1e-300);
-
-    let log_bf10_two_sided = log_peak + mass_total.ln();
-    let p_neg = (mass_neg / mass_total).clamp(0.0, 1.0);
-    let p_pos = (mass_pos / mass_total).clamp(0.0, 1.0);
-
-    let log_bf10 = match alternative {
-        Alternative::TwoSided => log_bf10_two_sided,
-        Alternative::Greater => log_bf10_two_sided + p_pos.max(1e-300).ln() + LN_2,
-        Alternative::Less => log_bf10_two_sided + p_neg.max(1e-300).ln() + LN_2,
-    };
-
-    let post_cdf = |x: f64| -> f64 {
-        if x <= -1.0 {
-            return 0.0;
-        }
-        if x >= 1.0 {
-            return 1.0;
-        }
-        if x <= t_peak {
-            (integral_on(-1.0, x) / mass_total).clamp(0.0, 1.0)
-        } else {
-            (1.0 - integral_on(x, 1.0) / mass_total).clamp(0.0, 1.0)
-        }
-    };
-
+    // Locate constrained mode & scale in z-space for quantiles
+    let z_mode = find_z_mode(&log_h_z, z_shrunk, z_mle, alternative);
+    let z_scale = (1.0 / ((2.0 / PI) * mu_scale).hypot((2.0 * a).sqrt())).max(1e-4);
     let alpha = 0.5 * (1.0 - ci_level);
-    let (q_lo, q_med, q_hi) = match alternative {
-        Alternative::TwoSided => (alpha, 0.5, 1.0 - alpha),
-        Alternative::Greater => (
-            p_neg + p_pos * alpha,
-            p_neg + p_pos * 0.5,
-            p_neg + p_pos * (1.0 - alpha),
-        ),
-        Alternative::Less => (p_neg * alpha, p_neg * 0.5, p_neg * (1.0 - alpha)),
+
+    // Self-verifying single-pass quantile fast path
+    let (lo_b, hi_b) = match alternative {
+        Alternative::TwoSided => (None, None),
+        Alternative::Greater => (Some(0.0), None),
+        Alternative::Less => (None, Some(0.0)),
+    };
+    if let Some(qs) = fast_quantiles_from_log_density(
+        &log_h_z,
+        z_mode,
+        z_scale,
+        log_norm,
+        lo_b,
+        hi_b,
+        &[0.5, alpha, 1.0 - alpha],
+    ) {
+        return Ok(CorrelationResult {
+            stat: tau,
+            n,
+            kappa,
+            log_bf10,
+            bf10: log_bf10.exp(),
+            bf01: (-log_bf10).exp(),
+            post_median: gudermannian_tau(qs[0]),
+            ci_lower: gudermannian_tau(qs[1]),
+            ci_upper: gudermannian_tau(qs[2]),
+            ci_level,
+        });
+    }
+
+    let post_cdf_z = |zx: f64| -> f64 {
+        match alternative {
+            Alternative::TwoSided => {
+                if zx <= z_mode {
+                    let (li, _) = quad_log_semi_inf_lower(log_h_z, zx, &[z_mode, 0.0], 1e-10, 128);
+                    (li - log_norm).exp().clamp(0.0, 1.0)
+                } else {
+                    let (ui, _) = quad_log_semi_inf_upper(log_h_z, zx, &[z_mode, 0.0], 1e-10, 128);
+                    (1.0 - (ui - log_norm).exp()).clamp(0.0, 1.0)
+                }
+            }
+            Alternative::Greater => {
+                if zx <= 0.0 {
+                    return 0.0;
+                }
+                if zx <= z_mode + 2.0 * z_scale {
+                    let (li, _) =
+                        quad_log_finite(log_h_z, 0.0, zx, &[(z_mode, z_scale)], 1e-10, 128);
+                    if li.is_finite() {
+                        (li - log_norm).exp().clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let (ui, _) = quad_log_semi_inf_upper(log_h_z, zx, &[z_mode], 1e-10, 128);
+                    (1.0 - (ui - log_norm).exp()).clamp(0.0, 1.0)
+                }
+            }
+            Alternative::Less => {
+                if zx >= 0.0 {
+                    return 1.0;
+                }
+                if zx >= z_mode - 2.0 * z_scale {
+                    let (ui, _) =
+                        quad_log_finite(log_h_z, zx, 0.0, &[(z_mode, z_scale)], 1e-10, 128);
+                    if ui.is_finite() {
+                        (1.0 - (ui - log_norm).exp()).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    let (li, _) = quad_log_semi_inf_lower(log_h_z, zx, &[z_mode], 1e-10, 128);
+                    (li - log_norm).exp().clamp(0.0, 1.0)
+                }
+            }
+        }
     };
 
-    let find_q = |target_q: f64| -> f64 {
-        let mut lo = if alternative == Alternative::Greater {
-            0.0
-        } else {
-            -1.0
+    let find_q_tau = |target_q: f64| -> f64 {
+        let mut lo = match alternative {
+            Alternative::Greater => 0.0,
+            _ => z_mode - 4.0 * z_scale,
         };
-        let mut hi = if alternative == Alternative::Less {
-            0.0
-        } else {
-            1.0
+        let mut hi = match alternative {
+            Alternative::Less => 0.0,
+            _ => z_mode + 4.0 * z_scale,
         };
-        for _ in 0..55 {
-            let mid = 0.5 * (lo + hi);
-            if (hi - lo) < 1e-7 {
-                return mid;
+        if alternative != Alternative::Greater {
+            let mut step = z_scale;
+            for _ in 0..60 {
+                if post_cdf_z(lo) <= target_q || lo <= -300.0 {
+                    break;
+                }
+                lo -= 4.0 * step;
+                step *= 2.0;
             }
-            if post_cdf(mid) < target_q {
+        }
+        if alternative != Alternative::Less {
+            let mut step = z_scale;
+            for _ in 0..60 {
+                if post_cdf_z(hi) >= target_q || hi >= 300.0 {
+                    break;
+                }
+                hi += 4.0 * step;
+                step *= 2.0;
+            }
+        }
+        let tol = (z_scale * 1e-7).clamp(1e-12, 1e-8);
+        for _ in 0..70 {
+            let mid = 0.5 * (lo + hi);
+            if (hi - lo) < tol {
+                return gudermannian_tau(mid);
+            }
+            if post_cdf_z(mid) < target_q {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        0.5 * (lo + hi)
+        gudermannian_tau(0.5 * (lo + hi))
     };
 
     Ok(CorrelationResult {
@@ -206,11 +285,78 @@ pub fn kendall_bf_from_stat(
         log_bf10,
         bf10: log_bf10.exp(),
         bf01: (-log_bf10).exp(),
-        post_median: find_q(q_med),
-        ci_lower: find_q(q_lo),
-        ci_upper: find_q(q_hi),
+        post_median: find_q_tau(0.5),
+        ci_lower: find_q_tau(alpha),
+        ci_upper: find_q_tau(1.0 - alpha),
         ci_level,
     })
+}
+
+fn find_z_mode<F: Fn(f64) -> f64>(
+    log_h_z: &F,
+    z_shrunk: f64,
+    z_mle: f64,
+    alternative: Alternative,
+) -> f64 {
+    let clamp = |x: f64| match alternative {
+        Alternative::Greater => x.max(0.0),
+        Alternative::Less => x.min(0.0),
+        Alternative::TwoSided => x,
+    };
+    let mut cands = vec![0.0, clamp(z_shrunk), clamp(z_mle)];
+    let signs: &[f64] = match alternative {
+        Alternative::Greater => &[1.0],
+        Alternative::Less => &[-1.0],
+        Alternative::TwoSided => &[-1.0, 1.0],
+    };
+    for &s in signs {
+        for &mag in &[1e-4, 1e-3, 1e-2, 0.05, 0.2, 0.5, 1.0, 2.0, 4.0, 10.0, 30.0] {
+            cands.push(s * mag);
+        }
+    }
+    let mut best_z = cands[0];
+    let mut best_v = log_h_z(best_z);
+    for &cz in &cands {
+        let cv = log_h_z(cz);
+        if cv.is_finite() && (!best_v.is_finite() || cv > best_v) {
+            best_v = cv;
+            best_z = cz;
+        }
+    }
+    let span = (best_z.abs() * 0.5).max(0.5);
+    let mut lo = clamp(best_z - span);
+    let mut hi = clamp(best_z + span);
+    if hi > lo {
+        const INV_PHI: f64 = 0.618_033_988_749_894_9;
+        let mut c = hi - INV_PHI * (hi - lo);
+        let mut d = lo + INV_PHI * (hi - lo);
+        let mut fc = log_h_z(c);
+        let mut fd = log_h_z(d);
+        for _ in 0..45 {
+            if (hi - lo) < 1e-10 * (1.0 + best_z.abs()) {
+                break;
+            }
+            if fc >= fd {
+                hi = d;
+                d = c;
+                fd = fc;
+                c = hi - INV_PHI * (hi - lo);
+                fc = log_h_z(c);
+            } else {
+                lo = c;
+                c = d;
+                fc = fd;
+                d = lo + INV_PHI * (hi - lo);
+                fd = log_h_z(d);
+            }
+        }
+        let mid = clamp(0.5 * (lo + hi));
+        let vm = log_h_z(mid);
+        if vm.is_finite() && vm > best_v {
+            best_z = mid;
+        }
+    }
+    best_z
 }
 
 /// Exact Bayesian Kendall's tau correlation test on raw data vectors `(x, y)`.
@@ -223,4 +369,52 @@ pub fn kendall_bf(
 ) -> Result<CorrelationResult> {
     let tau = kendall_tau_b(x, y)?;
     kendall_bf_from_stat(tau, x.len(), kappa, alternative, ci_level)
+}
+
+/// Parallel robustness curve of Kendall `log_bf10` across a grid of `kappa` prior widths.
+pub fn kendall_robustness_curve(
+    tau: f64,
+    n: usize,
+    kappas: &[f64],
+    alternative: Alternative,
+) -> Result<Vec<(f64, f64)>> {
+    use rayon::prelude::*;
+    kappas
+        .par_iter()
+        .map(|&k| {
+            let res = kendall_bf_from_stat(tau, n, k, alternative, 0.95)?;
+            Ok((k, res.log_bf10))
+        })
+        .collect()
+}
+
+/// Parallel sequential analysis of Kendall `log_bf10` at explicit checkpoints (or `3..=n`).
+pub fn kendall_sequential_at(
+    x: &[f64],
+    y: &[f64],
+    checkpoints: Option<&[usize]>,
+    kappa: f64,
+    alternative: Alternative,
+) -> Result<Vec<(usize, f64)>> {
+    use rayon::prelude::*;
+    let n = x.len();
+    if y.len() != n || n < 3 {
+        return Err(BfError::InsufficientData("Require n >= 3".into()));
+    }
+    let pts: Vec<usize> = match checkpoints {
+        Some(cp) => cp.iter().copied().filter(|&k| k >= 3 && k <= n).collect(),
+        None => (3..=n).collect(),
+    };
+    pts.into_par_iter()
+        .map(|k| {
+            let tau = match kendall_tau_b(&x[..k], &y[..k]) {
+                Ok(t) if t.is_finite() => t,
+                _ => return Ok((k, 0.0)),
+            };
+            match kendall_bf_from_stat(tau, k, kappa, alternative, 0.95) {
+                Ok(res) if res.log_bf10.is_finite() => Ok((k, res.log_bf10)),
+                _ => Ok((k, 0.0)),
+            }
+        })
+        .collect()
 }

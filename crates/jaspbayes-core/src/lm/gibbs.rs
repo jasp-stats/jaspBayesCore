@@ -16,7 +16,7 @@
 use nalgebra::{DMatrix, DVector, Matrix3};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rand_distr::{Distribution, Gamma, Normal, StandardNormal};
+use rand_distr::{Distribution, Gamma, StandardNormal};
 use rayon::prelude::*;
 
 use crate::design::contrasts::TermKind;
@@ -26,10 +26,29 @@ use crate::design::sufficient::{
 };
 use crate::design::{RScaleConfig, Term};
 use crate::error::{BfError, Result};
-use crate::lm::integrand::SubModelEvaluator;
+use crate::lm::integrand::{ClusterXtxInv, SchurPsdCache, SubModelEvaluator};
 use crate::lm::integrate::find_mode_and_covariance;
 use crate::lm::{ParameterSummary, PosteriorResult};
 use crate::math::special::quantile_sorted;
+
+/// Safe Gamma(shape, scale) draw returning `BfError::Numerical` instead of panicking on extreme inputs.
+#[inline]
+fn sample_gamma_safe(shape: f64, scale: f64, rng: &mut ChaCha8Rng) -> Result<f64> {
+    if !shape.is_finite() || shape <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return Err(BfError::Numerical(format!(
+            "Invalid Gamma parameters in Gibbs sampler: shape={shape}, scale={scale}"
+        )));
+    }
+    let dist = Gamma::new(shape, scale)
+        .map_err(|e| BfError::Numerical(format!("Gamma::new failed: {e}")))?;
+    let val = dist.sample(rng);
+    if !val.is_finite() || val <= 0.0 {
+        return Err(BfError::Numerical(
+            "Gamma sampler produced non-positive or non-finite draw".into(),
+        ));
+    }
+    Ok(val)
+}
 
 /// Sample posterior parameters of a single candidate model specified by `term_indices`
 /// using parallel chains of the exact conjugate Gibbs sampler.
@@ -92,7 +111,7 @@ pub fn sample_posterior(
             let mut rng =
                 ChaCha8Rng::seed_from_u64(seed.wrapping_add(chain_idx as u64 * 104729 + 7));
 
-            let mut sig2 = (sub.y_ss_centered / (n as f64)).max(1e-6);
+            let mut sig2 = (sub.y_ss_centered / (n as f64)).max(1e-300);
             let mut g: Vec<f64> = sub.g_rscales.iter().map(|&r| r * r).collect();
             let mut beta = DVector::zeros(p);
 
@@ -135,7 +154,7 @@ pub fn sample_posterior(
                 // 2. Sample mu | beta, sig2, y ~ N(y_mean - x_means' beta, sig2 / N)
                 let mu_mean = y_mean - x_means.dot(&beta);
                 let mu_sd = (sig2 / (n as f64)).sqrt();
-                let mu = Normal::new(mu_mean, mu_sd).unwrap().sample(&mut rng);
+                let mu = mu_mean + mu_sd * rng.sample::<f64, _>(StandardNormal);
 
                 // 3. Sample sig2 | mu, beta, g, y
                 let pred_centered = if p > 0 {
@@ -163,9 +182,10 @@ pub fn sample_posterior(
                 }
 
                 let shape_s = 0.5 * ((n + p) as f64);
-                let rate_s = (0.5 * (rss + prior_quad)).max(1e-12);
-                let prec = Gamma::new(shape_s, 1.0 / rate_s).unwrap().sample(&mut rng);
-                sig2 = (1.0 / prec).max(1e-12);
+                let rate_s = (0.5 * (rss + prior_quad)).max(1e-300);
+                // Sample InvGamma(shape_s, rate_s) via rate_s / Gamma(shape_s, 1.0) so rate_s never overflows 1/rate_s
+                let std_g = sample_gamma_safe(shape_s, 1.0, &mut rng)?;
+                sig2 = (rate_s / std_g).clamp(1e-300, 1e300);
 
                 // 4. Sample each g_i | beta_i, sig2
                 pos = 0;
@@ -178,9 +198,9 @@ pub fn sample_posterior(
                         pos += 1;
                     }
                     let shape_g = 0.5 * ((p_i + 1) as f64);
-                    let rate_g = (0.5 * (b2 / sig2 + r_i * r_i)).max(1e-12);
-                    let inv_g = Gamma::new(shape_g, 1.0 / rate_g).unwrap().sample(&mut rng);
-                    g[i] = (1.0 / inv_g).clamp(1e-12, 1e12);
+                    let rate_g = (0.5 * (b2 / sig2 + r_i * r_i)).max(1e-300);
+                    let std_g = sample_gamma_safe(shape_g, 1.0, &mut rng)?;
+                    g[i] = (rate_g / std_g).clamp(1e-300, 1e300);
                 }
 
                 if iter >= burnin {
@@ -332,11 +352,10 @@ pub fn sample_posterior_streaming(
             if m == 0 {
                 // Intercept-only null model: exact closed-form i.i.d. sampling!
                 let shape_s = 0.5 * ((n - 1) as f64);
-                let rate_s = (0.5 * y_ss).max(1e-12);
-                let gamma_dist = Gamma::new(shape_s, 1.0 / rate_s).unwrap();
+                let rate_s = (0.5 * y_ss).max(1e-300);
                 for _ in 0..per_chain {
-                    let prec = gamma_dist.sample(&mut rng);
-                    let sig2 = (1.0 / prec).max(1e-12);
+                    let std_g = sample_gamma_safe(shape_s, 1.0, &mut rng)?;
+                    let sig2 = (rate_s / std_g).clamp(1e-300, 1e300);
                     let mu =
                         y_mean + (sig2 / (n as f64)).sqrt() * rng.sample::<f64, _>(StandardNormal);
                     draws[0].push(mu);
@@ -422,7 +441,16 @@ pub fn sample_posterior_streaming(
                 );
 
                 let (mu, beta_f, sig2, r2) = if let Some(ref schur) = eval.suff.schur {
-                    draw_schur_conditional(schur, &u_curr, n, y_mean, y_ss, y_norm, &mut rng)?
+                    draw_schur_conditional(
+                        schur,
+                        eval.schur_psd.as_ref(),
+                        &u_curr,
+                        n,
+                        y_mean,
+                        y_ss,
+                        y_norm,
+                        &mut rng,
+                    )?
                 } else {
                     draw_pure_fixed_conditional(
                         &eval.suff,
@@ -550,7 +578,7 @@ fn mh_step_u<F>(
     for i in 0..m {
         let val = u_hat[i] + step[i];
         u_prop[i] = val;
-        if !(-60.0..=60.0).contains(&val) {
+        if !(-150.0..=150.0).contains(&val) {
             in_bounds = false;
         }
     }
@@ -578,7 +606,7 @@ fn mh_step_u<F>(
     for i in 0..m {
         let val = u_curr[i] + step_rw[i];
         u_prop[i] = val;
-        if !(-60.0..=60.0).contains(&val) {
+        if !(-150.0..=150.0).contains(&val) {
             in_bounds = false;
         }
     }
@@ -624,9 +652,9 @@ fn draw_pure_fixed_conditional(
 
     // Exact sig2 | g, y
     let shape_s = 0.5 * ((n - 1) as f64);
-    let rate_s = (0.5 * y_ss * (1.0 - r2_g)).max(1e-12);
-    let prec = Gamma::new(shape_s, 1.0 / rate_s).unwrap().sample(rng);
-    let sig2 = (1.0 / prec).max(1e-12);
+    let rate_s = (0.5 * y_ss * (1.0 - r2_g)).max(1e-300);
+    let std_g = sample_gamma_safe(shape_s, 1.0, rng)?;
+    let sig2 = (rate_s / std_g).clamp(1e-300, 1e300);
     let sd = sig2.sqrt();
 
     // Exact beta | sig2, g, y
@@ -660,8 +688,10 @@ fn draw_pure_fixed_conditional(
 /// Exact O(1)-in-`N` conditional draw `(mu, beta_f, sig2, r2) | u, y` for block-diagonal
 /// random-effects models (`SchurRandomPlan`), using Cochran's orthogonal-projection theorem
 /// on every collapsed pattern cluster so `R^2` includes ALL `N` subject random effects exactly!
+#[allow(clippy::too_many_arguments)]
 fn draw_schur_conditional(
     schur: &SchurRandomPlan,
+    schur_psd: Option<&SchurPsdCache>,
     u: &[f64],
     n: usize,
     y_mean: f64,
@@ -674,16 +704,33 @@ fn draw_schur_conditional(
     let k = schur.k_per_group;
 
     let inv_g: Vec<f64> = u.iter().map(|&ui| (-ui).exp()).collect();
+    let group_u: Vec<f64> = schur.group_col_to_g.iter().map(|&g_idx| u[g_idx]).collect();
     let group_inv_g: Vec<f64> = schur
         .group_col_to_g
         .iter()
         .map(|&g_idx| inv_g[g_idx])
         .collect();
 
-    // Pass 1: accumulate U^T B^{-1} U, U^T B^{-1} r, r^T B^{-1} r (O(1) per cluster)
+    let owned_cache;
+    let cache = match schur_psd {
+        Some(c) => c,
+        None => {
+            owned_cache = SchurPsdCache::build(schur);
+            &owned_cache
+        }
+    };
+
+    // Pass 1: accumulate U^T B^{-1} U, U^T B^{-1} r, r^T B^{-1} r AND cancellation-free PSD S_K / d_K
     let mut u_binv_u = DMatrix::zeros(p_k, p_k);
     let mut u_binv_r = DVector::zeros(p_k);
     let mut quad_r = 0.0;
+
+    let mut s_k = cache.ktk_perp.clone();
+    for (i, &g_idx) in schur.fixed_col_to_g.iter().enumerate() {
+        s_k[(i, i)] += inv_g[g_idx];
+    }
+    let mut d_k = cache.r_k_perp.clone();
+    let mut one_minus_quad_r = cache.res_perp_r;
 
     enum ClusterFactor {
         Scalar {
@@ -697,11 +744,13 @@ fn draw_schur_conditional(
 
     let mut factors: Vec<ClusterFactor> = Vec::with_capacity(schur.clusters.len());
 
-    for cluster in &schur.clusters {
+    for (cluster, xtx_inv) in schur.clusters.iter().zip(cache.cluster_invs.iter()) {
         match cluster {
             PatternCluster::Single(gb) => {
                 if k == 1 {
-                    let b = gb.xtx_s[(0, 0)] + group_inv_g[0];
+                    let x = gb.xtx_s[(0, 0)];
+                    let ig = group_inv_g[0];
+                    let b = x + ig;
                     if b <= 0.0 || !b.is_finite() {
                         return Err(BfError::Numerical("Single cluster B_s not SPD".into()));
                     }
@@ -720,6 +769,36 @@ fn draw_schur_conditional(
                             }
                         }
                     }
+                    if let ClusterXtxInv::ScalarSpd(inv_x) = xtx_inv {
+                        let delta = (ig / b) * (*inv_x);
+                        one_minus_quad_r += rs * rs * delta;
+                        for i in 0..p_k {
+                            let ui = gb.u_s[(0, i)];
+                            d_k[i] += ui * rs * delta;
+                            let ui_d = ui * delta;
+                            for j in i..p_k {
+                                let inc = ui_d * gb.u_s[(0, j)];
+                                s_k[(i, j)] += inc;
+                                if j != i {
+                                    s_k[(j, i)] += inc;
+                                }
+                            }
+                        }
+                    } else {
+                        one_minus_quad_r -= rs * rs * inv_b;
+                        for i in 0..p_k {
+                            let ui = gb.u_s[(0, i)];
+                            d_k[i] -= ui * rs * inv_b;
+                            let ui_inv_b = ui * inv_b;
+                            for j in i..p_k {
+                                let dec = ui_inv_b * gb.u_s[(0, j)];
+                                s_k[(i, j)] -= dec;
+                                if j != i {
+                                    s_k[(j, i)] -= dec;
+                                }
+                            }
+                        }
+                    }
                     factors.push(ClusterFactor::Scalar { inv_b });
                 } else {
                     let mut b_s = gb.xtx_s.clone();
@@ -734,6 +813,20 @@ fn draw_schur_conditional(
                     u_binv_r += gb.u_s.transpose() * &w_s;
                     let z_s = chol_b.solve(&gb.u_s);
                     u_binv_u += gb.u_s.transpose() * &z_s;
+
+                    if let ClusterXtxInv::DenseSpd(x_inv) = xtx_inv {
+                        let delta = SchurPsdCache::compute_dense_delta(x_inv, &group_u)
+                            .ok_or_else(|| BfError::Numerical("Single cluster Delta not SPD".into()))?;
+                        let wd = &delta * &gb.r_s;
+                        one_minus_quad_r += gb.r_s.dot(&wd);
+                        d_k += gb.u_s.transpose() * &wd;
+                        let zd = &delta * &gb.u_s;
+                        s_k += gb.u_s.transpose() * &zd;
+                    } else {
+                        one_minus_quad_r -= gb.r_s.dot(&w_s);
+                        d_k -= gb.u_s.transpose() * &w_s;
+                        s_k -= gb.u_s.transpose() * &z_s;
+                    }
                     factors.push(ClusterFactor::Dense {
                         l_b: chol_b.l(),
                         b_inv: chol_b.inverse(),
@@ -748,7 +841,9 @@ fn draw_schur_conditional(
                 ..
             } => {
                 if k == 1 {
-                    let b = xtx_0[(0, 0)] + group_inv_g[0];
+                    let x = xtx_0[(0, 0)];
+                    let ig = group_inv_g[0];
+                    let b = x + ig;
                     if b <= 0.0 || !b.is_finite() {
                         return Err(BfError::Numerical("Collapsed cluster B_0 not SPD".into()));
                     }
@@ -762,6 +857,34 @@ fn draw_schur_conditional(
                             u_binv_u[(i, j)] += inc;
                             if j != i {
                                 u_binv_u[(j, i)] += inc;
+                            }
+                        }
+                    }
+                    if let ClusterXtxInv::ScalarSpd(inv_x) = xtx_inv {
+                        let delta = (ig / b) * (*inv_x);
+                        one_minus_quad_r += delta * sym_rr[0];
+                        for i in 0..p_k {
+                            d_k[i] += delta * sym_ur[i];
+                            let row_off = i * p_k;
+                            for j in i..p_k {
+                                let inc = delta * sym_uu[row_off + j];
+                                s_k[(i, j)] += inc;
+                                if j != i {
+                                    s_k[(j, i)] += inc;
+                                }
+                            }
+                        }
+                    } else {
+                        one_minus_quad_r -= inv_b * sym_rr[0];
+                        for i in 0..p_k {
+                            d_k[i] -= inv_b * sym_ur[i];
+                            let row_off = i * p_k;
+                            for j in i..p_k {
+                                let dec = inv_b * sym_uu[row_off + j];
+                                s_k[(i, j)] -= dec;
+                                if j != i {
+                                    s_k[(j, i)] -= dec;
+                                }
                             }
                         }
                     }
@@ -799,6 +922,57 @@ fn draw_schur_conditional(
                             }
                         }
                     }
+                    if let ClusterXtxInv::DenseSpd(x_inv) = xtx_inv {
+                        let delta = SchurPsdCache::compute_dense_delta(x_inv, &group_u)
+                            .ok_or_else(|| BfError::Numerical("Collapsed cluster Delta not SPD".into()))?;
+                        for a in 0..k {
+                            for b in a..k {
+                                let d_ab = delta[(a, b)];
+                                if d_ab == 0.0 {
+                                    continue;
+                                }
+                                let ab = sym_pair_index(a, b, k);
+                                one_minus_quad_r += d_ab * sym_rr[ab];
+                                let ur_off = ab * p_k;
+                                let uu_off = ab * pk2;
+                                for i in 0..p_k {
+                                    d_k[i] += d_ab * sym_ur[ur_off + i];
+                                    let row_off = uu_off + i * p_k;
+                                    for j in i..p_k {
+                                        let inc = d_ab * sym_uu[row_off + j];
+                                        s_k[(i, j)] += inc;
+                                        if j != i {
+                                            s_k[(j, i)] += inc;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for a in 0..k {
+                            for b in a..k {
+                                let m_ab = b_inv[(a, b)];
+                                if m_ab == 0.0 {
+                                    continue;
+                                }
+                                let ab = sym_pair_index(a, b, k);
+                                one_minus_quad_r -= m_ab * sym_rr[ab];
+                                let ur_off = ab * p_k;
+                                let uu_off = ab * pk2;
+                                for i in 0..p_k {
+                                    d_k[i] -= m_ab * sym_ur[ur_off + i];
+                                    let row_off = uu_off + i * p_k;
+                                    for j in i..p_k {
+                                        let dec = m_ab * sym_uu[row_off + j];
+                                        s_k[(i, j)] -= dec;
+                                        if j != i {
+                                            s_k[(j, i)] -= dec;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     factors.push(ClusterFactor::Dense {
                         l_b: chol_b.l(),
                         b_inv,
@@ -808,24 +982,17 @@ fn draw_schur_conditional(
         }
     }
 
-    // Form Schur complement S_K and reduced RHS d_K
-    let mut s_k = &schur.ktk - &u_binv_u;
-    for (i, &g_idx) in schur.fixed_col_to_g.iter().enumerate() {
-        s_k[(i, i)] += inv_g[g_idx];
-    }
-    let d_k = &schur.r_k - &u_binv_r;
-
     let chol_sk = s_k
         .cholesky()
         .ok_or_else(|| BfError::Numerical("Schur complement S_K not SPD".into()))?;
     let sol_k = chol_sk.solve(&d_k);
-    let r2_g = (quad_r + d_k.dot(&sol_k)).clamp(0.0, 1.0 - 1e-15);
+    let one_minus_r2_g = (one_minus_quad_r - d_k.dot(&sol_k)).max(1e-300);
 
     // Step 2: Exact sig2 | g, y
     let shape_s = 0.5 * ((n - 1) as f64);
-    let rate_s = (0.5 * y_ss * (1.0 - r2_g)).max(1e-12);
-    let prec = Gamma::new(shape_s, 1.0 / rate_s).unwrap().sample(rng);
-    let sig2 = (1.0 / prec).max(1e-12);
+    let rate_s = (0.5 * y_ss * one_minus_r2_g).max(1e-300);
+    let std_g = sample_gamma_safe(shape_s, 1.0, rng)?;
+    let sig2 = (rate_s / std_g).clamp(1e-300, 1e300);
     let sd = sig2.sqrt();
 
     // Step 3: Exact theta_K = [beta_F; gamma_C; mu - y_bar] | sig2, g, y
@@ -1072,15 +1239,45 @@ fn draw_cochran_3(
     p33: f64,
     rng: &mut ChaCha8Rng,
 ) -> (f64, f64, f64, f64) {
-    let p3 = Matrix3::new(p11, p12, p13, p12, p22, p23, p13, p23, p33);
-    let eig = p3.symmetric_eigen();
+    // Normalize into correlation coordinates before eigendecomposition so wildly differing
+    // component scales (e.g. y scaled by 1e6) never drop genuine lower-scale directions!
+    let s = [
+        p11.max(0.0).sqrt(),
+        p22.max(0.0).sqrt(),
+        p33.max(0.0).sqrt(),
+    ];
+    let c12 = if s[0] > 0.0 && s[1] > 0.0 {
+        (p12 / (s[0] * s[1])).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let c13 = if s[0] > 0.0 && s[2] > 0.0 {
+        (p13 / (s[0] * s[2])).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let c23 = if s[1] > 0.0 && s[2] > 0.0 {
+        (p23 / (s[1] * s[2])).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let c3 = Matrix3::new(
+        if s[0] > 0.0 { 1.0 } else { 0.0 },
+        c12,
+        c13,
+        c12,
+        if s[1] > 0.0 { 1.0 } else { 0.0 },
+        c23,
+        c13,
+        c23,
+        if s[2] > 0.0 { 1.0 } else { 0.0 },
+    );
+    let eig = c3.symmetric_eigen();
     let mut order = [0usize, 1, 2];
     order.sort_by(|&a, &b| eig.eigenvalues[b].total_cmp(&eig.eigenvalues[a]));
 
-    let max_d = eig.eigenvalues[order[0]].max(0.0);
-    let tol = 1e-13 * max_d.max(1e-30);
-
-    let mut a = [0.0f64; 3];
+    let tol = 1e-13;
+    let mut a_corr = [0.0f64; 3];
     let mut r = 0usize;
     let mut u_in_sq = 0.0;
 
@@ -1094,9 +1291,9 @@ fn draw_cochran_3(
             u_in_sq += u_draw * u_draw;
             let scale = d.sqrt() * u_draw;
             let col = eig.eigenvectors.column(idx);
-            a[0] += scale * col[0];
-            a[1] += scale * col[1];
-            a[2] += scale * col[2];
+            a_corr[0] += scale * col[0];
+            a_corr[1] += scale * col[1];
+            a_corr[2] += scale * col[2];
             r += 1;
         }
     }
@@ -1109,7 +1306,12 @@ fn draw_cochran_3(
         0.0
     };
 
-    (a[0], a[1], a[2], u_in_sq + w_rem)
+    (
+        s[0] * a_corr[0],
+        s[1] * a_corr[1],
+        s[2] * a_corr[2],
+        u_in_sq + w_rem,
+    )
 }
 
 /// Aggregate multi-chain parameter draws and `R^2` draws into a `PosteriorResult`.
@@ -1119,9 +1321,15 @@ fn summarize_chains(
     total_samples: usize,
     ci_level: f64,
 ) -> Result<PosteriorResult> {
+    if !ci_level.is_finite() || ci_level <= 0.0 || ci_level >= 1.0 {
+        return Err(BfError::InvalidInput(
+            "ci_level must be strictly between 0 and 1".into(),
+        ));
+    }
     let n_full_params = full_names.len();
     let alpha = 0.5 * (1.0 - ci_level);
     let mut summaries = Vec::with_capacity(n_full_params);
+    let mut param_draws = Vec::with_capacity(n_full_params);
     for p_idx in 0..n_full_params {
         let mut combined = Vec::with_capacity(total_samples);
         for (draws, _) in &chain_outputs {
@@ -1129,7 +1337,11 @@ fn summarize_chains(
         }
         let n_f = combined.len() as f64;
         let mean = combined.iter().sum::<f64>() / n_f;
-        let var = combined.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_f - 1.0);
+        let var = if combined.len() > 1 {
+            combined.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_f - 1.0)
+        } else {
+            0.0
+        };
         combined.sort_by(|a, b| a.total_cmp(b));
         summaries.push(ParameterSummary {
             name: full_names[p_idx].clone(),
@@ -1139,20 +1351,33 @@ fn summarize_chains(
             ci_lower: quantile_sorted(&combined, alpha),
             ci_upper: quantile_sorted(&combined, 1.0 - alpha),
         });
+        param_draws.push((full_names[p_idx].clone(), combined));
     }
 
     let mut all_r2 = Vec::with_capacity(total_samples);
     for (_, r2s) in &chain_outputs {
         all_r2.extend_from_slice(r2s);
     }
-    let r2_mean = all_r2.iter().sum::<f64>() / (all_r2.len() as f64);
+    let n_r2 = all_r2.len() as f64;
+    let r2_mean = all_r2.iter().sum::<f64>() / n_r2;
+    let r2_var = if all_r2.len() > 1 {
+        all_r2.iter().map(|&v| (v - r2_mean).powi(2)).sum::<f64>() / (n_r2 - 1.0)
+    } else {
+        0.0
+    };
     all_r2.sort_by(|a, b| a.total_cmp(b));
+
+    let r_squared_ci_lower = quantile_sorted(&all_r2, alpha);
+    let r_squared_ci_upper = quantile_sorted(&all_r2, 1.0 - alpha);
 
     Ok(PosteriorResult {
         summaries,
         r_squared_mean: r2_mean,
-        r_squared_ci_lower: quantile_sorted(&all_r2, alpha),
-        r_squared_ci_upper: quantile_sorted(&all_r2, 1.0 - alpha),
+        r_squared_sd: r2_var.sqrt(),
+        r_squared_ci_lower,
+        r_squared_ci_upper,
         n_samples: total_samples,
+        r_squared_draws: all_r2,
+        param_draws,
     })
 }

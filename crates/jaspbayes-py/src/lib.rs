@@ -311,6 +311,9 @@ fn bas_models_to_py<'py>(
         d.set_item("bf_m", m.bf_m)?;
         d.set_item("fit_stat", m.fit_stat)?;
         d.set_item("shrinkage", m.shrinkage)?;
+        d.set_item("df_resid", m.df_resid)?;
+        d.set_item("cond_mean", &m.cond_mean)?;
+        d.set_item("cond_sd", &m.cond_sd)?;
         out.push(d);
     }
     Ok(out)
@@ -327,6 +330,7 @@ fn bas_coeffs_to_py<'py>(
         d.set_item("p_incl", c.p_incl)?;
         d.set_item("p_incl_given_data", c.p_incl_given_data)?;
         d.set_item("bf_incl", c.bf_incl)?;
+        d.set_item("log_bf_incl", c.log_bf_incl)?;
         d.set_item("post_mean", c.post_mean)?;
         d.set_item("post_sd", c.post_sd)?;
         d.set_item("ci_lower", c.ci_lower)?;
@@ -366,13 +370,30 @@ fn py_ttest_bf<'py>(
     rscale: f64,
     alternative: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if !mu0.is_finite() {
+        return Err(PyValueError::new_err("mu0 must be finite"));
+    }
     let alt = parse_alternative(alternative)?;
     let prior = EffectSizePrior::DefaultCauchy { rscale };
     let res = py
         .allow_threads(|| match y {
             None => one_sample_ttest_bf(&x, mu0, prior, alt),
-            Some(ref yv) if paired => paired_ttest_bf(&x, yv, prior, alt),
-            Some(ref yv) => independent_ttest_bf(&x, yv, prior, alt),
+            Some(ref yv) if paired => {
+                if mu0 == 0.0 {
+                    paired_ttest_bf(&x, yv, prior, alt)
+                } else {
+                    let x_shift: Vec<f64> = x.iter().map(|&v| v - mu0).collect();
+                    paired_ttest_bf(&x_shift, yv, prior, alt)
+                }
+            }
+            Some(ref yv) => {
+                if mu0 == 0.0 {
+                    independent_ttest_bf(&x, yv, prior, alt)
+                } else {
+                    let x_shift: Vec<f64> = x.iter().map(|&v| v - mu0).collect();
+                    independent_ttest_bf(&x_shift, yv, prior, alt)
+                }
+            }
         })
         .map_err(to_py_err)?;
     ttest_result_to_py(py, &res)
@@ -497,18 +518,46 @@ fn py_robustness_curve<'py>(
 
 /// Parallel sequential Bayes factor trajectory for a one-sample Bayesian t-test.
 #[pyfunction]
-#[pyo3(signature = (x, mu0=0.0, rscale=0.7071067811865476, alternative="two-sided"))]
+#[pyo3(signature = (x, mu0=0.0, rscale=0.7071067811865476, alternative="two-sided", checkpoints=None))]
 fn py_sequential_one_sample<'py>(
     py: Python<'py>,
     x: Vec<f64>,
     mu0: f64,
     rscale: f64,
     alternative: &str,
+    checkpoints: Option<Vec<usize>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let alt = parse_alternative(alternative)?;
     let prior = EffectSizePrior::DefaultCauchy { rscale };
     let rows = py
-        .allow_threads(|| sequential_one_sample(&x, mu0, prior, alt))
+        .allow_threads(|| sequential_one_sample_at(&x, mu0, checkpoints.as_deref(), prior, alt))
+        .map_err(to_py_err)?;
+    let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("n", n_vals)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel sequential Bayes factor trajectory for an independent two-sample Bayesian t-test.
+#[pyfunction]
+#[pyo3(signature = (values, groups, rscale=0.7071067811865476, alternative="two-sided", max_points=Some(250)))]
+fn py_sequential_independent<'py>(
+    py: Python<'py>,
+    values: Vec<f64>,
+    groups: Vec<u8>,
+    rscale: f64,
+    alternative: &str,
+    max_points: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let prior = EffectSizePrior::DefaultCauchy { rscale };
+    let rows = py
+        .allow_threads(|| sequential_independent(&values, &groups, max_points, prior, alt))
         .map_err(to_py_err)?;
     let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
     let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
@@ -1472,7 +1521,8 @@ fn py_anova_bf<'py>(
     n_chains=4,
     ci_level=0.95,
     seed=42,
-    factor_levels=None
+    factor_levels=None,
+    return_samples=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_sample_posterior<'py>(
@@ -1491,6 +1541,7 @@ fn py_sample_posterior<'py>(
     ci_level: f64,
     seed: u64,
     factor_levels: Option<BTreeMap<String, Vec<String>>>,
+    return_samples: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dt = build_data_table(y, fixed_factors, random_factors, covariates, factor_levels)?;
 
@@ -1523,12 +1574,13 @@ fn py_sample_posterior<'py>(
         })
         .map_err(to_py_err)?;
 
-    posterior_result_to_py(py, &post)
+    posterior_result_to_py(py, &post, return_samples)
 }
 
 fn posterior_result_to_py<'py>(
     py: Python<'py>,
     post: &PosteriorResult,
+    return_samples: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     let mut sums = Vec::with_capacity(post.summaries.len());
@@ -1544,9 +1596,18 @@ fn posterior_result_to_py<'py>(
     }
     out.set_item("summaries", sums)?;
     out.set_item("r_squared_mean", post.r_squared_mean)?;
+    out.set_item("r_squared_sd", post.r_squared_sd)?;
     out.set_item("r_squared_ci_lower", post.r_squared_ci_lower)?;
     out.set_item("r_squared_ci_upper", post.r_squared_ci_upper)?;
     out.set_item("n_samples", post.n_samples)?;
+    if return_samples {
+        out.set_item("r_squared_draws", &post.r_squared_draws)?;
+        let pd = PyDict::new(py);
+        for (nm, draws) in &post.param_draws {
+            pd.set_item(nm, draws)?;
+        }
+        out.set_item("param_draws", pd)?;
+    }
     Ok(out)
 }
 
@@ -1898,7 +1959,8 @@ fn py_eval_models_wide<'py>(
     iterations=4000,
     n_chains=4,
     ci_level=0.95,
-    seed=42
+    seed=42,
+    return_samples=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_sample_posterior_wide<'py>(
@@ -1918,6 +1980,7 @@ fn py_sample_posterior_wide<'py>(
     n_chains: usize,
     ci_level: f64,
     seed: u64,
+    return_samples: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let cell_bufs: Vec<PySlice<f64>> = cells
         .iter()
@@ -1971,7 +2034,7 @@ fn py_sample_posterior_wide<'py>(
         })
         .map_err(to_py_err)?;
 
-    posterior_result_to_py(py, &post)
+    posterior_result_to_py(py, &post, return_samples)
 }
 
 /// Zero-copy wide RM-ANOVA multi-model exact collapsed posterior sampler from ONE streaming scan,
@@ -1990,7 +2053,8 @@ fn py_sample_posterior_wide<'py>(
     rscale_random=1.0,
     rscale_cont=0.3535533905932738,
     rscale_effects=None,
-    ci_level=0.95
+    ci_level=0.95,
+    return_samples=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_sample_models_posterior_wide<'py>(
@@ -2008,6 +2072,7 @@ fn py_sample_models_posterior_wide<'py>(
     rscale_cont: f64,
     rscale_effects: Option<BTreeMap<String, f64>>,
     ci_level: f64,
+    return_samples: bool,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     let cell_bufs: Vec<PySlice<f64>> = cells
         .iter()
@@ -2061,9 +2126,295 @@ fn py_sample_models_posterior_wide<'py>(
 
     let mut out = Vec::with_capacity(results.len());
     for post in &results {
-        out.push(posterior_result_to_py(py, post)?);
+        out.push(posterior_result_to_py(py, post, return_samples)?);
     }
     Ok(out)
+}
+
+/// Parallel sequential Bayesian binomial trajectory.
+#[pyfunction]
+#[pyo3(signature = (is_success, theta0=0.5, prior_a=1.0, prior_b=1.0, alternative="two-sided", checkpoints=None))]
+fn py_binomial_sequential<'py>(
+    py: Python<'py>,
+    is_success: Vec<bool>,
+    theta0: f64,
+    prior_a: f64,
+    prior_b: f64,
+    alternative: &str,
+    checkpoints: Option<Vec<usize>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let rows = py
+        .allow_threads(|| {
+            binomial_sequential(
+                &is_success,
+                checkpoints.as_deref(),
+                theta0,
+                prior_a,
+                prior_b,
+                alt,
+            )
+        })
+        .map_err(to_py_err)?;
+    let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("n", n_vals)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel robustness curve for Pearson correlation across a `kappas` grid.
+#[pyfunction]
+#[pyo3(signature = (r, n, kappas, alternative="two-sided"))]
+fn py_pearson_robustness_curve<'py>(
+    py: Python<'py>,
+    r: f64,
+    n: usize,
+    kappas: Vec<f64>,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let rows = py
+        .allow_threads(|| pearson_robustness_curve(r, n, &kappas, alt))
+        .map_err(to_py_err)?;
+    let sc: Vec<f64> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("rscale", sc)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel sequential Pearson correlation trajectory.
+#[pyfunction]
+#[pyo3(signature = (x, y, kappa=1.0, alternative="two-sided", checkpoints=None))]
+fn py_pearson_sequential<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    kappa: f64,
+    alternative: &str,
+    checkpoints: Option<Vec<usize>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let rows = py
+        .allow_threads(|| pearson_sequential_at(&x, &y, checkpoints.as_deref(), kappa, alt))
+        .map_err(to_py_err)?;
+    let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("n", n_vals)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel robustness curve for Kendall's tau correlation across a `kappas` grid.
+#[pyfunction]
+#[pyo3(signature = (tau, n, kappas, alternative="two-sided"))]
+fn py_kendall_robustness_curve<'py>(
+    py: Python<'py>,
+    tau: f64,
+    n: usize,
+    kappas: Vec<f64>,
+    alternative: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let rows = py
+        .allow_threads(|| kendall_robustness_curve(tau, n, &kappas, alt))
+        .map_err(to_py_err)?;
+    let sc: Vec<f64> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("rscale", sc)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+/// Parallel sequential Kendall's tau correlation trajectory.
+#[pyfunction]
+#[pyo3(signature = (x, y, kappa=1.0, alternative="two-sided", checkpoints=None))]
+fn py_kendall_sequential<'py>(
+    py: Python<'py>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    kappa: f64,
+    alternative: &str,
+    checkpoints: Option<Vec<usize>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let alt = parse_alternative(alternative)?;
+    let rows = py
+        .allow_threads(|| kendall_sequential_at(&x, &y, checkpoints.as_deref(), kappa, alt))
+        .map_err(to_py_err)?;
+    let n_vals: Vec<usize> = rows.iter().map(|&(k, _)| k).collect();
+    let log_bf10: Vec<f64> = rows.iter().map(|&(_, lbf)| lbf).collect();
+    let bf10: Vec<f64> = log_bf10.iter().map(|&lbf| lbf.exp()).collect();
+
+    let d = PyDict::new(py);
+    d.set_item("n", n_vals)?;
+    d.set_item("log_bf10", log_bf10)?;
+    d.set_item("bf10", bf10)?;
+    Ok(d)
+}
+
+// ── Pure-Rust BMA & Posterior Draw Primitives ───────────────────────────────
+
+#[pyfunction]
+fn py_compute_model_posteriors<'py>(
+    py: Python<'py>,
+    log_evidence: Vec<f64>,
+    prior_probs: Vec<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = compute_model_posteriors(&log_evidence, &prior_probs).map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("log_prior_probs", res.log_prior_probs)?;
+    d.set_item("log_post_probs", res.log_post_probs)?;
+    d.set_item("prior_probs", res.prior_probs)?;
+    d.set_item("post_probs", res.post_probs)?;
+    d.set_item("bf_m", res.bf_m)?;
+    d.set_item("log_bf_m", res.log_bf_m)?;
+    Ok(d)
+}
+
+fn inclusion_result_to_py<'py>(
+    py: Python<'py>,
+    res: InclusionBfResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("p_incl_prior", res.p_incl_prior)?;
+    d.set_item("p_excl_prior", res.p_excl_prior)?;
+    d.set_item("p_incl", res.p_incl)?;
+    d.set_item("p_excl", res.p_excl)?;
+    d.set_item("bf_incl", res.bf_incl)?;
+    d.set_item("log_bf_incl", res.log_bf_incl)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (which_flat, n_models, p, log_post_probs, log_prior_probs, forced_mask=None))]
+fn py_inclusion_bfs<'py>(
+    py: Python<'py>,
+    which_flat: Vec<u8>,
+    n_models: usize,
+    p: usize,
+    log_post_probs: Vec<f64>,
+    log_prior_probs: Vec<f64>,
+    forced_mask: Option<Vec<bool>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = inclusion_bfs(
+        &which_flat,
+        n_models,
+        p,
+        &log_post_probs,
+        &log_prior_probs,
+        forced_mask.as_deref(),
+    )
+    .map_err(to_py_err)?;
+    inclusion_result_to_py(py, res)
+}
+
+#[pyfunction]
+fn py_matched_inclusion_bfs<'py>(
+    py: Python<'py>,
+    which_flat: Vec<u8>,
+    n_models: usize,
+    p: usize,
+    log_post_probs: Vec<f64>,
+    log_prior_probs: Vec<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = matched_inclusion_bfs(&which_flat, n_models, p, &log_post_probs, &log_prior_probs)
+        .map_err(to_py_err)?;
+    inclusion_result_to_py(py, res)
+}
+
+#[pyfunction]
+#[pyo3(signature = (probs, model_terms=None, target_mass=0.999, min_prob=1e-5, max_models=512))]
+fn py_select_bma_model_indices<'py>(
+    py: Python<'py>,
+    probs: Vec<f64>,
+    model_terms: Option<Vec<Vec<usize>>>,
+    target_mass: f64,
+    min_prob: f64,
+    max_models: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = select_bma_model_indices(
+        &probs,
+        model_terms.as_deref(),
+        target_mass,
+        min_prob,
+        max_models,
+    );
+    let d = PyDict::new(py);
+    d.set_item("indices", res.indices)?;
+    d.set_item("weights", res.weights)?;
+    d.set_item("omitted_mass", res.omitted_mass)?;
+    Ok(d)
+}
+
+#[pyfunction]
+fn py_weighted_empirical_quantiles(
+    draw_arrays: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    probs: Vec<f64>,
+) -> Vec<f64> {
+    let slices: Vec<&[f64]> = draw_arrays.iter().map(|v| v.as_slice()).collect();
+    weighted_empirical_quantiles(&slices, &weights, &probs)
+}
+
+#[pyfunction]
+#[pyo3(signature = (grid, draw_arrays, weights, reflect_bounds=None, max_kde_points=2000))]
+fn py_weighted_empirical_kde(
+    grid: Vec<f64>,
+    draw_arrays: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    reflect_bounds: Option<(f64, f64)>,
+    max_kde_points: usize,
+) -> Option<Vec<f64>> {
+    let slices: Vec<&[f64]> = draw_arrays.iter().map(|v| v.as_slice()).collect();
+    weighted_empirical_kde(&grid, &slices, &weights, reflect_bounds, max_kde_points)
+}
+
+#[pyfunction]
+#[pyo3(signature = (draws, prob=0.95))]
+fn py_hpd_interval(draws: Vec<f64>, prob: f64) -> (f64, f64) {
+    hpd_interval(&draws, prob)
+}
+
+#[pyfunction]
+#[pyo3(signature = (draws, prob=0.95))]
+fn py_equal_tailed_interval(draws: Vec<f64>, prob: f64) -> (f64, f64) {
+    equal_tailed_interval(&draws, prob)
+}
+
+#[pyfunction]
+#[pyo3(signature = (draws, ci_level=0.95))]
+fn py_summarize_draws<'py>(
+    py: Python<'py>,
+    draws: Vec<f64>,
+    ci_level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = summarize_draws(&draws, ci_level);
+    let d = PyDict::new(py);
+    d.set_item("mean", s.mean)?;
+    d.set_item("sd", s.sd)?;
+    d.set_item("median", s.median)?;
+    d.set_item("ci_lower", s.ci_lower)?;
+    d.set_item("ci_upper", s.ci_upper)?;
+    d.set_item("hpd_lower", s.hpd_lower)?;
+    d.set_item("hpd_upper", s.hpd_upper)?;
+    Ok(d)
 }
 
 #[pymodule]
@@ -2075,9 +2426,11 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_informed_posterior_summary, m)?)?;
     m.add_function(wrap_pyfunction!(py_robustness_curve, m)?)?;
     m.add_function(wrap_pyfunction!(py_sequential_one_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sequential_independent, m)?)?;
     m.add_function(wrap_pyfunction!(py_equivalence_ttest_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_wilcoxon_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_binomial_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binomial_sequential, m)?)?;
     m.add_function(wrap_pyfunction!(py_multinomial_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_informed_multinomial_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_informed_binomial_bf, m)?)?;
@@ -2086,9 +2439,22 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_ab_test_bf, m)?)?;
     m.add_function(wrap_pyfunction!(py_pearson_bf_from_stat, m)?)?;
     m.add_function(wrap_pyfunction!(py_pearson_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pearson_robustness_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pearson_sequential, m)?)?;
     m.add_function(wrap_pyfunction!(py_kendall_bf_from_stat, m)?)?;
     m.add_function(wrap_pyfunction!(py_kendall_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kendall_robustness_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kendall_sequential, m)?)?;
     m.add_function(wrap_pyfunction!(py_spearman_bf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_compute_model_posteriors, m)?)?;
+    m.add_function(wrap_pyfunction!(py_inclusion_bfs, m)?)?;
+    m.add_function(wrap_pyfunction!(py_matched_inclusion_bfs, m)?)?;
+    m.add_function(wrap_pyfunction!(py_select_bma_model_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(py_weighted_empirical_quantiles, m)?)?;
+    m.add_function(wrap_pyfunction!(py_weighted_empirical_kde, m)?)?;
+    m.add_function(wrap_pyfunction!(py_hpd_interval, m)?)?;
+    m.add_function(wrap_pyfunction!(py_equal_tailed_interval, m)?)?;
+    m.add_function(wrap_pyfunction!(py_summarize_draws, m)?)?;
     m.add_function(wrap_pyfunction!(py_bas_lm, m)?)?;
     m.add_function(wrap_pyfunction!(py_bas_glm_logistic, m)?)?;
     m.add_function(wrap_pyfunction!(py_lm_bf, m)?)?;

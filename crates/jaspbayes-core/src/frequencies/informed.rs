@@ -13,14 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rand_distr::{Distribution, StandardNormal};
+use rand_distr::{Beta as RandBeta, Distribution, StandardNormal};
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{Beta as StatrsBeta, ContinuousCDF, Gamma as StatrsGamma};
 use statrs::function::gamma::ln_gamma;
 
 use crate::error::{BfError, Result};
 use crate::math::special::{
-    log_dnorm, norm_cdf, norm_ppf, quantile_sorted, sample_mean_sd, LN_SQRT_2PI,
+    inv_log_beta_cdf, log_add_exp, log_dnorm, log_pbeta_pair, logsumexp, norm_cdf, norm_ppf,
+    quantile_sorted, sample_mean_sd, LN_SQRT_2PI,
 };
 
 /// Result of an informed (order/equality-constrained) Bayesian multinomial or binomial test.
@@ -360,48 +361,64 @@ fn sample_truncated_gamma(
         }
     }
 
-    // Fallback: log-domain slice sampler on (lo_c, hi) for `log p(z) = (shape - 1) ln(z) - z`.
+    // Fallback: Neal (2003) stepping-out + shrinkage slice sampler on (lo_c, hi) for
+    // `log p(z) = (shape - 1) ln(z) - z`. Preserves stationarity by returning `x` on stall.
     let log_pdf = |z: f64| -> f64 {
-        if z <= 0.0 {
+        if z <= 0.0 || !z.is_finite() {
             f64::NEG_INFINITY
         } else {
             (shape - 1.0) * z.ln() - z
         }
     };
-    let mut x = match hi {
+    let x = match hi {
         Some(h) => {
-            if curr > lo_c && curr < h {
+            if curr > lo_c && curr < h && curr.is_finite() {
                 curr
             } else {
                 0.5 * (lo_c + h)
             }
         }
         None => {
-            if curr > lo_c {
+            if curr > lo_c && curr.is_finite() {
                 curr
             } else {
-                lo_c + 1.0
+                lo_c + shape.sqrt().max(1.0)
             }
         }
     };
     let lx = log_pdf(x);
+    if !lx.is_finite() {
+        return x;
+    }
     let e_exp: f64 = -rng.gen_range(1e-12_f64..1.0).ln();
     let y_slice = lx - e_exp;
 
-    let mut l_b = lo_c;
-    let mut r_b = match hi {
-        Some(h) => h,
-        None => {
-            let mut r = x + (shape.sqrt().max(1.0));
-            let mut steps = 0;
-            while log_pdf(r) > y_slice && steps < 64 {
-                r += (r - lo_c).max(1.0);
-                steps += 1;
-            }
-            r
-        }
+    // Random initial bracket around x of width w, then step out left and right
+    let w = match hi {
+        Some(h) => (h - lo_c).min(shape.sqrt().max(1.0)),
+        None => shape.sqrt().max(1.0),
     };
+    let u_off: f64 = rng.gen_range(0.0_f64..1.0);
+    let mut l_b = (x - w * u_off).max(lo_c);
+    let mut r_b = match hi {
+        Some(h) => (l_b + w).min(h),
+        None => l_b + w,
+    };
+    let mut steps_l = 0;
+    while l_b > lo_c && log_pdf(l_b) > y_slice && steps_l < 64 {
+        l_b = (l_b - w).max(lo_c);
+        steps_l += 1;
+    }
+    let mut steps_r = 0;
+    let hi_lim = hi.unwrap_or(f64::INFINITY);
+    while r_b < hi_lim && log_pdf(r_b) > y_slice && steps_r < 64 {
+        r_b = (r_b + w * (1.0 + steps_r as f64)).min(hi_lim);
+        steps_r += 1;
+    }
     for _ in 0..80 {
+        if r_b <= l_b {
+            break;
+        }
         let cand = rng.gen_range(l_b..=r_b);
         if log_pdf(cand) >= y_slice {
             return cand;
@@ -412,7 +429,6 @@ fn sample_truncated_gamma(
             r_b = cand;
         }
     }
-    x = 0.5 * (l_b + r_b);
     x
 }
 
@@ -437,23 +453,74 @@ fn sample_truncated_beta(a: f64, b: f64, lo: f64, hi: f64, curr: f64, rng: &mut 
         }
     }
 
-    // Fallback: slice sampler on [lo_c, hi_c].
+    // Exact log-space inverse-CDF sampling (works deep in extreme tails where linear CDF underflows)
+    let u: f64 = rng.gen_range(1e-12..1.0 - 1e-12);
+    if lo_c <= 0.5 {
+        let lp_lo = if lo_c <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            log_pbeta_pair(lo_c, 1.0 - lo_c, a, b)
+        };
+        let lp_hi = if hi_c >= 1.0 {
+            0.0
+        } else {
+            log_pbeta_pair(hi_c, 1.0 - hi_c, a, b)
+        };
+        if lp_hi.is_finite() && lp_hi > lp_lo {
+            let log_target = log_add_exp((1.0 - u).ln() + lp_lo, u.ln() + lp_hi);
+            let draw = inv_log_beta_cdf(log_target, a, b);
+            if draw.is_finite() && draw >= lo_c && draw <= hi_c {
+                return draw;
+            }
+        }
+    } else {
+        // Reflect y = 1 - x ~ Beta(b, a) on [1 - hi_c, 1 - lo_c]
+        let y_lo = 1.0 - hi_c;
+        let y_hi = 1.0 - lo_c;
+        let lp_lo = if y_lo <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            log_pbeta_pair(y_lo, hi_c, b, a)
+        };
+        let lp_hi = if y_hi >= 1.0 {
+            0.0
+        } else {
+            log_pbeta_pair(y_hi, lo_c, b, a)
+        };
+        if lp_hi.is_finite() && lp_hi > lp_lo {
+            let log_target = log_add_exp((1.0 - u).ln() + lp_lo, u.ln() + lp_hi);
+            let y_draw = inv_log_beta_cdf(log_target, b, a);
+            let draw = 1.0 - y_draw;
+            if draw.is_finite() && draw >= lo_c && draw <= hi_c {
+                return draw;
+            }
+        }
+    }
+
+    // Last-resort slice sampler on [lo_c, hi_c], preserving stationarity by returning `x` on stall
     let log_pdf = |th: f64| -> f64 {
         if th <= 0.0 || th >= 1.0 {
             f64::NEG_INFINITY
         } else {
-            (a - 1.0) * th.ln() + (b - 1.0) * (1.0 - th).ln()
+            (a - 1.0) * th.ln() + (b - 1.0) * (-th).ln_1p()
         }
     };
     let mut l_b = lo_c;
     let mut r_b = hi_c;
-    let x = if curr > lo_c && curr < hi_c {
+    let x = if curr > lo_c && curr < hi_c && curr.is_finite() {
         curr
     } else {
         0.5 * (lo_c + hi_c)
     };
-    let y_slice = log_pdf(x) - (-rng.gen_range(1e-12_f64..1.0).ln());
+    let lx = log_pdf(x);
+    if !lx.is_finite() {
+        return x;
+    }
+    let y_slice = lx - (-rng.gen_range(1e-12_f64..1.0).ln());
     for _ in 0..80 {
+        if r_b <= l_b {
+            break;
+        }
         let cand = rng.gen_range(l_b..=r_b);
         if log_pdf(cand) >= y_slice {
             return cand;
@@ -464,19 +531,22 @@ fn sample_truncated_beta(a: f64, b: f64, lo: f64, hi: f64, curr: f64, rng: &mut 
             r_b = cand;
         }
     }
-    0.5 * (l_b + r_b)
+    x
 }
 
-/// Meng & Wong (1996) iterative bridge sampling estimator from `q11, q12` (target samples) and
-/// `q21, q22` (proposal MVN samples). Returns `(logml, re2)`.
+/// Meng & Wong (1996) iterative bridge sampling estimator strictly in log-space from
+/// `q11, q12` (target samples) and `q21, q22` (proposal MVN samples). Returns `(logml, re2)`.
 fn meng_wong_bridge(q11: &[f64], q12: &[f64], q21: &[f64], q22: &[f64], maxiter: usize) -> (f64, f64) {
     let n1 = q11.len();
     let n2 = q21.len();
     if n1 == 0 || n2 == 0 {
         return (f64::NAN, f64::NAN);
     }
-    let mut l1: Vec<f64> = q11.iter().zip(q12.iter()).map(|(a, b)| a - b).collect();
+    let l1: Vec<f64> = q11.iter().zip(q12.iter()).map(|(a, b)| a - b).collect();
     let l2: Vec<f64> = q21.iter().zip(q22.iter()).map(|(a, b)| a - b).collect();
+    if l1.iter().any(|x| x.is_nan()) || l2.iter().any(|x| x.is_nan()) {
+        return (f64::NAN, f64::NAN);
+    }
 
     let mut l1_sorted: Vec<f64> = l1.iter().copied().filter(|x| x.is_finite()).collect();
     if l1_sorted.is_empty() {
@@ -485,66 +555,94 @@ fn meng_wong_bridge(q11: &[f64], q12: &[f64], q21: &[f64], q22: &[f64], maxiter:
     l1_sorted.sort_by(|a, b| a.total_cmp(b));
     let lstar = quantile_sorted(&l1_sorted, 0.5);
 
-    let s1 = (n1 as f64) / ((n1 + n2) as f64);
-    let s2 = (n2 as f64) / ((n1 + n2) as f64);
     let n1f = n1 as f64;
     let n2f = n2 as f64;
+    let s1 = n1f / (n1f + n2f);
+    let s2 = n2f / (n1f + n2f);
+    let log_s1 = s1.ln();
+    let log_s2 = s2.ln();
+    let log_ratio_n = (n1f / n2f).ln();
 
-    let mut r = 0.5_f64;
+    let mut log_r = 0.0_f64;
+    let mut num_terms = vec![0.0; n2];
+    let mut den_terms = vec![0.0; n1];
+    let mut ok = false;
     for _ in 0..maxiter.max(50) {
-        let r_old = r;
-        let mut num = 0.0;
-        for &v in &l2 {
-            let e = (v - lstar).exp();
-            if e.is_finite() {
-                num += e / (s1 * e + s2 * r);
-            } else {
-                // e == +inf => ratio e / (s1*e + s2*r) -> 1/s1
-                num += 1.0 / s1;
-            }
-        }
-        let mut den = 0.0;
-        for &v in &l1 {
+        let log_r_old = log_r;
+        for (i, &v) in l2.iter().enumerate() {
             let d = v - lstar;
-            let denom_term = if d > 700.0 {
-                continue;
+            // ln(exp(d) / (s1 * exp(d) + s2 * exp(log_r))) = -log_add_exp(log_s1, log_s2 + log_r - d)
+            num_terms[i] = if d.is_infinite() {
+                if d.is_sign_positive() {
+                    -log_s1
+                } else {
+                    f64::NEG_INFINITY
+                }
             } else {
-                1.0 / (s1 * d.exp() + s2 * r)
+                -log_add_exp(log_s1, log_s2 + log_r - d)
             };
-            den += denom_term;
         }
-        if den <= 0.0 || !num.is_finite() || !den.is_finite() {
-            break;
+        for (i, &v) in l1.iter().enumerate() {
+            let d = v - lstar;
+            // ln(1 / (s1 * exp(d) + s2 * exp(log_r))) = -log_add_exp(log_s1 + d, log_s2 + log_r)
+            den_terms[i] = if d.is_infinite() {
+                if d.is_sign_positive() {
+                    f64::NEG_INFINITY
+                } else {
+                    -(log_s2 + log_r)
+                }
+            } else {
+                -log_add_exp(log_s1 + d, log_s2 + log_r)
+            };
         }
-        r = (n1f / n2f) * (num / den);
-        if r <= 0.0 || !r.is_finite() {
-            break;
+        let log_num = logsumexp(&num_terms);
+        let log_den = logsumexp(&den_terms);
+        if !log_num.is_finite() || !log_den.is_finite() {
+            return (f64::NAN, f64::NAN);
         }
-        if ((r - r_old) / r).abs() <= 1e-10 {
+        log_r = log_ratio_n + log_num - log_den;
+        if !log_r.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        if (log_r - log_r_old).abs() <= 1e-10 {
+            ok = true;
             break;
         }
     }
-    let logml = r.ln() + lstar;
+    if !ok && !log_r.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let logml = log_r + lstar;
+    if !logml.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
 
     // Relative MSE estimate matching Frühwirth-Schnatter (2004) / `bridgesampling:::.computeRMSE`
-    // f1 = l1 - logml, f2 = l2 - logml
+    // Computed strictly in log-space (zero clamping)
     let g1: Vec<f64> = l1
         .iter()
         .map(|&v| {
-            let d = (v - logml).clamp(-700.0, 700.0).exp();
-            1.0 / (s1 * d + s2)
+            let d = v - logml;
+            if d.is_infinite() && d.is_sign_positive() {
+                0.0
+            } else {
+                (-log_add_exp(log_s1 + d, log_s2)).exp()
+            }
         })
         .collect();
     let g2: Vec<f64> = l2
         .iter()
         .map(|&v| {
-            let d = (v - logml).clamp(-700.0, 700.0).exp();
-            d / (s1 * d + s2)
+            let d = v - logml;
+            if d.is_infinite() && d.is_sign_negative() {
+                0.0
+            } else {
+                (-log_add_exp(log_s1, log_s2 - d)).exp()
+            }
         })
         .collect();
     let (m1, sd1) = sample_mean_sd(&g1);
     let (m2, sd2) = sample_mean_sd(&g2);
-    // Estimate lag-0 + autocorrelation-adjusted effective sample size for MCMC draws `g1`
     let ess1 = estimate_ess(&g1);
     let re2_1 = if m1 > 0.0 && ess1 > 0.0 {
         (sd1 * sd1) / (ess1 * m1 * m1)
@@ -556,7 +654,6 @@ fn meng_wong_bridge(q11: &[f64], q12: &[f64], q21: &[f64], q22: &[f64], maxiter:
     } else {
         0.0
     };
-    l1.clear();
     (logml, (re2_1 + re2_2).max(0.0))
 }
 
@@ -1066,7 +1163,10 @@ pub fn informed_multinomial_bf(
     let mut ci_uppers = Vec::with_capacity(k);
     for i in 0..k {
         let ai = alphas[i] + counts[i] as f64;
-        let bi = (sum_xa - ai).max(1e-12);
+        let bi: f64 = (0..k)
+            .filter(|&j| j != i)
+            .map(|j| alphas[j] + counts[j] as f64)
+            .sum();
         let dist = StatrsBeta::new(ai, bi)
             .map_err(|e| BfError::Numerical(format!("Invalid marginal Beta: {e}")))?;
         post_means.push(ai / sum_xa);
@@ -1091,14 +1191,22 @@ pub fn informed_multinomial_bf(
         });
     }
 
-    // 1. Exact equality Bayes factors (`mult_bf_equality`)
+    // 1. Exact equality Bayes factors (`mult_bf_equality`) and collapsed-equality marginal updates
     let mut log_bfe_eq = 0.0;
+    let mut eq_penalty_total = 0.0;
     for eq in &eqs {
         let ke = eq.len() as f64;
         let eq_x: Vec<f64> = eq.iter().map(|&idx| counts[idx] as f64).collect();
         let eq_a: Vec<f64> = eq.iter().map(|&idx| alphas[idx]).collect();
         let sum_eq_x: f64 = eq_x.iter().sum();
         let sum_eq_a: f64 = eq_a.iter().sum();
+        if sum_eq_a - (ke - 1.0) <= 0.0 {
+            return Err(BfError::InvalidInput(
+                "Collapsed equality Dirichlet prior parameter sum(alpha) - (k_eq - 1) must be > 0"
+                    .into(),
+            ));
+        }
+        eq_penalty_total += ke - 1.0;
         let lb_eq_a = eq_a.iter().map(|&a| ln_gamma(a)).sum::<f64>() - ln_gamma(sum_eq_a);
         let lb_eq_xa = eq_a
             .iter()
@@ -1107,6 +1215,35 @@ pub fn informed_multinomial_bf(
             .sum::<f64>()
             - ln_gamma(sum_eq_a + sum_eq_x);
         log_bfe_eq += (lb_eq_xa - lb_eq_a) + sum_eq_x * ke.ln();
+    }
+
+    // Total collapsed Dirichlet posterior concentration across all k categories (accounting for equalities)
+    let sum_xa_collapsed = sum_xa - eq_penalty_total;
+
+    // Update exact marginal posteriors for equality clusters when no inequality clauses override them
+    for eq in &eqs {
+        let ke = eq.len() as f64;
+        let a_eq: f64 = eq.iter().map(|&idx| alphas[idx] + counts[idx] as f64).sum::<f64>() - (ke - 1.0);
+        let b_eq = sum_xa_collapsed - a_eq;
+        if b_eq > 0.0 {
+            if let Ok(dist) = StatrsBeta::new(a_eq, b_eq) {
+                let m = (a_eq / sum_xa_collapsed) / ke;
+                let lo = dist.inverse_cdf(tail) / ke;
+                let hi = dist.inverse_cdf(1.0 - tail) / ke;
+                for &idx in eq {
+                    post_means[idx] = m;
+                    ci_lowers[idx] = lo;
+                    ci_uppers[idx] = hi;
+                }
+            }
+        } else {
+            // All k categories belong to this single equality cluster -> exact point mass 1/k
+            for &idx in eq {
+                post_means[idx] = 1.0 / ke;
+                ci_lowers[idx] = 1.0 / ke;
+                ci_uppers[idx] = 1.0 / ke;
+            }
+        }
     }
 
     // 2. Inequality Bayes factors via collapsed Dirichlet Gibbs + Bridge sampling
@@ -1122,12 +1259,21 @@ pub fn informed_multinomial_bf(
         let mut weights = Vec::with_capacity(g);
         let mut a_prior = Vec::with_capacity(g);
         let mut x_cnts = Vec::with_capacity(g);
+        let mut clause_members = 0usize;
         for grp in &clause.groups {
             let kg = grp.len() as f64;
+            clause_members += grp.len();
             let a_sum: f64 = grp.iter().map(|&idx| alphas[idx]).sum();
             let x_sum: f64 = grp.iter().map(|&idx| counts[idx] as f64).sum();
+            let a_coll = a_sum - (kg - 1.0);
+            if a_coll <= 0.0 {
+                return Err(BfError::InvalidInput(
+                    "Collapsed equality Dirichlet prior parameter sum(alpha) - (k_eq - 1) must be > 0"
+                        .into(),
+                ));
+            }
             weights.push(kg);
-            a_prior.push((a_sum - (kg - 1.0)).max(1e-6));
+            a_prior.push(a_coll);
             x_cnts.push(x_sum);
         }
         let a_post: Vec<f64> = a_prior
@@ -1154,11 +1300,34 @@ pub fn informed_multinomial_bf(
         log_bfe_ineq += logml_prior - logml_post;
         re2_total += re2_prior + re2_post;
 
-        // Update constrained posterior summaries for categories in this clause when all categories covered
-        if g <= k && post_samples.len() > 10 {
+        // Update constrained posterior summaries for categories in this clause.
+        // For partial clauses (clause_members < k), scale conditional simplex draws by
+        // independent total-mass draws S_clause ~ Beta(A_in, A_out) so marginals sum <= 1.0!
+        if post_samples.len() > 10 {
+            let s_draws: Option<Vec<f64>> = if clause_members < k {
+                let a_in: f64 = a_post.iter().sum();
+                let a_out = sum_xa_collapsed - a_in;
+                if a_in > 0.0 && a_out > 0.0 {
+                    RandBeta::new(a_in, a_out)
+                        .ok()
+                        .map(|bd| (0..post_samples.len()).map(|_| bd.sample(&mut rng)).collect())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for (gi, grp) in clause.groups.iter().enumerate() {
                 let w = weights[gi];
-                let col: Vec<f64> = post_samples.iter().map(|r| r[gi] / w).collect();
+                let col: Vec<f64> = if let Some(ref sd) = s_draws {
+                    post_samples
+                        .iter()
+                        .zip(sd.iter())
+                        .map(|(r, &s)| (r[gi] * s) / w)
+                        .collect()
+                } else {
+                    post_samples.iter().map(|r| r[gi] / w).collect()
+                };
                 let (m, lo, hi) = summarize_column_draws(&col, ci_level);
                 for &orig_idx in grp {
                     post_means[orig_idx] = m;
@@ -1253,8 +1422,14 @@ pub fn informed_binomial_bf(
     let sum_a: f64 = alphas.iter().sum();
     let sum_b: f64 = betas.iter().sum();
     let kf = k as f64;
-    let a_h0 = (sum_a - kf + 1.0).max(1e-6);
-    let b_h0 = (sum_b - kf + 1.0).max(1e-6);
+    let a_h0 = sum_a - kf + 1.0;
+    let b_h0 = sum_b - kf + 1.0;
+    if a_h0 <= 0.0 || b_h0 <= 0.0 {
+        return Err(BfError::InvalidInput(
+            "Collapsed null Beta prior parameters sum(alpha) - k + 1 and sum(beta) - k + 1 must be > 0"
+                .into(),
+        ));
+    }
     let log_ml_h0 = sum_log_coef + lbeta2(sum_x + a_h0, sum_n - sum_x + b_h0) - lbeta2(a_h0, b_h0);
 
     // Encompassing posterior summaries
@@ -1309,11 +1484,27 @@ pub fn informed_binomial_bf(
             lbeta_xe_he += lbeta2(xf + alphas[idx], nf - xf + betas[idx]);
             lbeta_e_he += lbeta2(alphas[idx], betas[idx]);
         }
-        let ah0 = (sa - ke + 1.0).max(1e-6);
-        let bh0 = (sb - ke + 1.0).max(1e-6);
+        let ah0 = sa - ke + 1.0;
+        let bh0 = sb - ke + 1.0;
+        if ah0 <= 0.0 || bh0 <= 0.0 {
+            return Err(BfError::InvalidInput(
+                "Collapsed equality Beta prior parameters sum(alpha) - k_eq + 1 and sum(beta) - k_eq + 1 must be > 0"
+                    .into(),
+            ));
+        }
         let lbeta_xe_h0 = lbeta2(sx + ah0, sn - sx + bh0);
         let lbeta_e_h0 = lbeta2(ah0, bh0);
         log_bfe_eq += (lbeta_xe_he - lbeta_e_he) - (lbeta_xe_h0 - lbeta_e_h0);
+        if let Ok(dist) = StatrsBeta::new(sx + ah0, sn - sx + bh0) {
+            let m = (sx + ah0) / (sn + ah0 + bh0);
+            let lo = dist.inverse_cdf(tail);
+            let hi = dist.inverse_cdf(1.0 - tail);
+            for &idx in eq {
+                post_means[idx] = m;
+                ci_lowers[idx] = lo;
+                ci_uppers[idx] = hi;
+            }
+        }
     }
 
     // 2. Inequality Bayes factors
@@ -1336,8 +1527,15 @@ pub fn informed_binomial_bf(
             let b_sum: f64 = grp.iter().map(|&idx| betas[idx]).sum();
             let x_sum: f64 = grp.iter().map(|&idx| successes[idx] as f64).sum();
             let n_sum: f64 = grp.iter().map(|&idx| trials[idx] as f64).sum();
-            a_prior.push((a_sum - (kg - 1.0)).max(1e-6));
-            b_prior.push((b_sum - (kg - 1.0)).max(1e-6));
+            let a_coll = a_sum - (kg - 1.0);
+            let b_coll = b_sum - (kg - 1.0);
+            if a_coll <= 0.0 || b_coll <= 0.0 {
+                return Err(BfError::InvalidInput(
+                    "Collapsed equality Beta prior parameters must be > 0".into(),
+                ));
+            }
+            a_prior.push(a_coll);
+            b_prior.push(b_coll);
             x_cnts.push(x_sum);
             n_cnts.push(n_sum);
         }

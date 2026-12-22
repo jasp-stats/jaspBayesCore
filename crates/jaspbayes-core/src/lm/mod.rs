@@ -143,7 +143,14 @@ pub struct ParameterSummary {
 pub struct PosteriorResult {
     pub summaries: Vec<ParameterSummary>,
     pub r_squared_mean: f64,
+    pub r_squared_sd: f64,
     pub r_squared_ci_lower: f64,
     pub r_squared_ci_upper: f64,
     pub n_samples: usize,
+    /// Sorted posterior `R^2` draws across all chains (used for exact empirical BMA mixing).
+    #[serde(default)]
+    pub r_squared_draws: Vec<f64>,
+    /// Sorted posterior draws per parameter `(name, sorted_draws)` (used for exact empirical BMA mixing).
+    #[serde(default)]
+    pub param_draws: Vec<(String, Vec<f64>)>,
 }

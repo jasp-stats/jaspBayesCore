@@ -11,6 +11,7 @@ use statrs::function::gamma::{digamma, ln_gamma};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::error::{BfError, Result};
+use crate::math::special::log_ndtr;
 
 /// Supported BGLMM/BLMM response distributions (exact match to JASP `MixedModelsBGLMM.qml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,8 +404,16 @@ pub fn eval_obs(
             let phi = aux;
             let (mu, dmu) = link.eval_pos_link(eta)?;
             let denom = phi + mu;
-            let log_p = (phi / denom).ln();
-            let log_q = (mu / denom).ln();
+            let log_p = if mu < phi {
+                -(mu / phi).ln_1p()
+            } else {
+                (phi / denom).ln()
+            };
+            let log_q = if phi < mu {
+                -(phi / mu).ln_1p()
+            } else {
+                (mu / denom).ln()
+            };
             let ll = ln_gamma(y + phi) - ln_gamma(phi) - ln_gamma(y + 1.0)
                 + phi * log_p
                 + if y > 0.0 { y * log_q } else { 0.0 };
@@ -413,7 +422,8 @@ pub fn eval_obs(
             } else {
                 (phi * (y - mu) / (mu * denom)) * dmu
             };
-            let d_phi = digamma(y + phi) - digamma(phi) + log_p + 1.0 - (y + phi) / denom;
+            // Exact cancellation-free identity: 1 - (y + phi)/(phi + mu) == (mu - y)/(phi + mu)
+            let d_phi = digamma(y + phi) - digamma(phi) + log_p + (mu - y) / denom;
             ObsEval {
                 log_lik: ll,
                 d_eta,
@@ -501,22 +511,19 @@ fn eval_binomial_obs(link: Link, k: f64, n: f64, eta: f64, log_binom: f64) -> Op
             })
         }
         Link::Probit => {
-            let log_p = log_norm_cdf(eta);
-            let log_1mp = log_norm_cdf(-eta);
-            let pdf = norm_pdf(eta);
+            let log_p = log_ndtr(eta);
+            let log_1mp = log_ndtr(-eta);
             let fail = n - k;
             let mut ll = log_binom;
             let mut d_eta = 0.0;
             if k > 0.0 {
                 ll += k * log_p;
-                // pdf / Phi(eta) = exp(log_pdf - log_Phi)
-                d_eta += k * (log_norm_pdf(eta) - log_p).exp();
+                d_eta += k * inv_mills_norm(eta);
             }
             if fail > 0.0 {
                 ll += fail * log_1mp;
-                d_eta -= fail * (log_norm_pdf(eta) - log_1mp).exp();
+                d_eta -= fail * inv_mills_norm(-eta);
             }
-            let _ = pdf;
             Some(ObsEval {
                 log_lik: ll,
                 d_eta,
@@ -621,18 +628,18 @@ fn norm_cdf(x: f64) -> f64 {
     0.5 * erfc(-x * FRAC_1_SQRT_2)
 }
 
-/// Stable `log(Phi(x))` avoiding underflow in the far left tail (`x < -8`).
+/// Cancellation-free inverse Mills ratio `phi(x) / Phi(x)` across all `x in R`.
+/// Smooth everywhere (no discontinuity at `x = -8`) and avoids `log_pdf - log_ndtr`
+/// cancellation for deep left-tail `x < -35`.
 #[inline]
-fn log_norm_cdf(x: f64) -> f64 {
-    if x > -8.0 {
-        norm_cdf(x).ln()
+fn inv_mills_norm(x: f64) -> f64 {
+    if x >= -35.0 {
+        (log_norm_pdf(x) - log_ndtr(x)).exp()
     } else {
-        // Asymptotic expansion of Mills' ratio for x -> -inf:
-        // Phi(x) = phi(x)/|x| * (1 - 1/x^2 + 3/x^4 - 15/x^6 + 105/x^8 - ...)
         let ax = -x;
         let inv2 = 1.0 / (ax * ax);
         let series = 1.0 - inv2 * (1.0 - inv2 * (3.0 - inv2 * (15.0 - inv2 * 105.0)));
-        log_norm_pdf(x) - ax.ln() + series.ln()
+        ax / series
     }
 }
 

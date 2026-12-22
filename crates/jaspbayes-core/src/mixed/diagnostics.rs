@@ -136,6 +136,9 @@ pub fn vehtari_rhat_ess(chains: &[Vec<f64>]) -> (f64, f64, f64) {
     if chains.is_empty() || chains[0].len() < 4 {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
+    if chains.iter().any(|c| c.iter().any(|x| !x.is_finite())) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     // Check for constant draws
     let first = chains[0][0];
     let is_const = chains
@@ -261,7 +264,7 @@ fn classic_rhat(chains: &[Vec<f64>]) -> f64 {
         .sum::<f64>()
         / m;
     if w <= 0.0 {
-        return 1.0;
+        return if b > 0.0 { f64::INFINITY } else { 1.0 };
     }
     let var_hat = ((n - 1.0) / n) * w + b / n;
     (var_hat / w).sqrt()

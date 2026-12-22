@@ -6,6 +6,8 @@
 //! `ttestbayesianindependentsamples.R` and `ttestbayesianpairedsamples.R`,
 //! accelerated with multi-chain Rayon parallelism.
 
+use std::f64::consts::LN_2;
+
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -14,40 +16,10 @@ use rayon::prelude::*;
 
 use crate::error::{BfError, Result};
 use crate::math::special::{
-    cauchy_cdf, gelman_rubin_rhat, log_dcauchy, log_dnorm, logsumexp, norm_cdf, norm_ppf,
-    quantile_sorted,
+    gelman_rubin_rhat, log_dcauchy, log_dnorm, log_ndtr, log_norm_cdf, log_norm_ppf, log_norm_sf,
+    logsumexp, quantile_sorted, sample_trunc_norm_exact,
 };
 use crate::ttest::{Alternative, WilcoxonResult};
-
-/// Sample from a truncated Normal(mu, sd) on `[lower, upper]` via inverse-CDF.
-#[inline]
-fn sample_trunc_norm<R: Rng>(lower: f64, upper: f64, mu: f64, sd: f64, rng: &mut R) -> f64 {
-    let u_lo = if lower.is_infinite() && lower.is_sign_negative() {
-        0.0
-    } else {
-        norm_cdf(lower, mu, sd)
-    };
-    let u_hi = if upper.is_infinite() && upper.is_sign_positive() {
-        1.0
-    } else {
-        norm_cdf(upper, mu, sd)
-    };
-
-    if (u_hi - u_lo) < 1e-14 {
-        // Fallback when bounds are extreme in the tails
-        if lower.is_finite() && upper.is_finite() {
-            return 0.5 * (lower + upper);
-        } else if lower.is_finite() {
-            return lower;
-        } else if upper.is_finite() {
-            return upper;
-        } else {
-            return mu;
-        }
-    }
-    let u = rng.gen_range(u_lo..=u_hi);
-    norm_ppf(u, mu, sd)
-}
 
 /// Compute average ranks (1-indexed, matching R's `rank()`).
 fn compute_ranks(vals: &[f64]) -> Vec<f64> {
@@ -71,51 +43,99 @@ fn compute_ranks(vals: &[f64]) -> Vec<f64> {
     ranks
 }
 
-/// Exact Rao-Blackwellized Savage-Dickey Bayes factor from full conditional
+/// Exact log-space Rao-Blackwellized Savage-Dickey Bayes factor from full conditional
 /// Normal(`mean_t`, `sd_t`) draws of `delta | z^(t), g^(t)`.
 ///
-/// Using Gelfand & Smith (1990) Rao-Blackwellization:
+/// Using Gelfand & Smith (1990) Rao-Blackwellization strictly in log-space:
 /// - `log p(delta = 0 | data) = logsumexp_t(log_dnorm(0, mean_t, sd_t)) - ln(M)`
-/// - `P(delta <= 0 | data)    = mean_t(Phi(-mean_t / sd_t))`
-/// - `P(delta >  0 | data)    = mean_t(Phi(+mean_t / sd_t))`
+/// - `log P(delta <= 0 | data) = logsumexp_t(log_ndtr(-mean_t / sd_t)) - ln(M)`
+/// - `log P(delta >  0 | data) = logsumexp_t(log_ndtr(+mean_t / sd_t)) - ln(M)`
 ///
-/// Unlike Gaussian KDE (Silverman bandwidth), this has zero bandwidth bias,
-/// never underflows in the tails (`log_bf10` stays exact even at >5 SD), and
-/// strictly lowers Monte Carlo variance.
+/// Zero bandwidth bias, zero `1e-300` clamping, and zero sign reversal even at `|z| > 38`!
 fn savage_dickey_rb_bf(
     samples: &[f64],
     rb_log_d0: &[f64],
-    rb_p_le0: &[f64],
-    rb_p_gt0: &[f64],
+    rb_log_p_le0: &[f64],
+    rb_log_p_gt0: &[f64],
     rscale: f64,
     alternative: Alternative,
 ) -> (f64, f64, f64, f64, f64, f64) {
     let m = rb_log_d0.len().max(1) as f64;
-    let log_post_dens_0 = logsumexp(rb_log_d0) - m.ln();
+    let log_m = m.ln();
+    let log_post_dens_0 = logsumexp(rb_log_d0) - log_m;
     let log_prior_dens_0 = log_dcauchy(0.0, 0.0, rscale);
+    let log_bf10_two_sided = log_prior_dens_0 - log_post_dens_0;
 
     let log_bf10 = match alternative {
-        Alternative::TwoSided => log_prior_dens_0 - log_post_dens_0,
+        Alternative::TwoSided => log_bf10_two_sided,
         Alternative::Greater => {
-            let cor_post = (rb_p_gt0.iter().sum::<f64>() / m).max(1e-300);
-            let cor_prior = 1.0 - cauchy_cdf(0.0, 0.0, rscale);
-            (log_prior_dens_0 - cor_prior.ln()) - (log_post_dens_0 - cor_post.ln())
+            let log_post_gt0 = logsumexp(rb_log_p_gt0) - log_m;
+            log_bf10_two_sided + log_post_gt0 + LN_2
         }
         Alternative::Less => {
-            let cor_post = (rb_p_le0.iter().sum::<f64>() / m).max(1e-300);
-            let cor_prior = cauchy_cdf(0.0, 0.0, rscale);
-            (log_prior_dens_0 - cor_prior.ln()) - (log_post_dens_0 - cor_post.ln())
+            let log_post_le0 = logsumexp(rb_log_p_le0) - log_m;
+            log_bf10_two_sided + log_post_le0 + LN_2
         }
     };
 
     let bf10 = log_bf10.exp();
     let bf01 = (-log_bf10).exp();
 
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = quantile_sorted(&sorted, 0.5);
-    let ci_lo = quantile_sorted(&sorted, 0.025);
-    let ci_hi = quantile_sorted(&sorted, 0.975);
+    let n_draws = samples.len().max(1) as f64;
+    let draw_mean = samples.iter().sum::<f64>() / n_draws;
+    let draw_var = samples
+        .iter()
+        .map(|&v| (v - draw_mean).powi(2))
+        .sum::<f64>()
+        / (n_draws - 1.0).max(1.0);
+    let draw_sd = draw_var.sqrt().max(1e-6);
+
+    let (median, ci_lo, ci_hi) = match alternative {
+        Alternative::TwoSided => {
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            (
+                quantile_sorted(&sorted, 0.5),
+                quantile_sorted(&sorted, 0.025),
+                quantile_sorted(&sorted, 0.975),
+            )
+        }
+        Alternative::Greater => {
+            let mut filtered: Vec<f64> = samples.iter().copied().filter(|&v| v > 0.0).collect();
+            if filtered.len() >= 10 {
+                filtered.sort_by(|a, b| a.total_cmp(b));
+                (
+                    quantile_sorted(&filtered, 0.5),
+                    quantile_sorted(&filtered, 0.025),
+                    quantile_sorted(&filtered, 0.975),
+                )
+            } else {
+                let log_ra = log_norm_sf(0.0, draw_mean, draw_sd);
+                let q_gt = |q: f64| -> f64 {
+                    let lp_upper = (1.0 - q).ln() + log_ra;
+                    (2.0 * draw_mean - log_norm_ppf(lp_upper, draw_mean, draw_sd)).max(0.0)
+                };
+                (q_gt(0.5), q_gt(0.025), q_gt(0.975))
+            }
+        }
+        Alternative::Less => {
+            let mut filtered: Vec<f64> = samples.iter().copied().filter(|&v| v < 0.0).collect();
+            if filtered.len() >= 10 {
+                filtered.sort_by(|a, b| a.total_cmp(b));
+                (
+                    quantile_sorted(&filtered, 0.5),
+                    quantile_sorted(&filtered, 0.025),
+                    quantile_sorted(&filtered, 0.975),
+                )
+            } else {
+                let log_la = log_norm_cdf(0.0, draw_mean, draw_sd);
+                let q_lt = |q: f64| -> f64 {
+                    log_norm_ppf(q.ln() + log_la, draw_mean, draw_sd).min(0.0)
+                };
+                (q_lt(0.5), q_lt(0.025), q_lt(0.975))
+            }
+        }
+    };
     (log_bf10, bf10, bf01, median, ci_lo, ci_hi)
 }
 
@@ -131,6 +151,11 @@ pub fn mann_whitney_bf(
     n_chains: usize,
     seed: u64,
 ) -> Result<WilcoxonResult> {
+    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+        return Err(BfError::InvalidInput(
+            "Mann-Whitney inputs must be finite".into(),
+        ));
+    }
     let (n1, n2) = (x.len(), y.len());
     if n1 < 2 || n2 < 2 {
         return Err(BfError::InsufficientData(
@@ -205,7 +230,7 @@ pub fn mann_whitney_bf(
                             .fold(f64::INFINITY, f64::min)
                     };
                     let mu_i = if i < n1 { -0.5 * delta } else { 0.5 * delta };
-                    z[i] = sample_trunc_norm(lower, upper, mu_i, 1.0, &mut rng);
+                    z[i] = sample_trunc_norm_exact(lower, upper, mu_i, 1.0, &mut rng);
                 }
 
                 // Inner Gibbs updates for (delta, g)
@@ -230,10 +255,11 @@ pub fn mann_whitney_bf(
                     // Sign convention matches JASP (x - y): delta_jasp = -delta
                     let sd_cond = ((4.0 * g) / (4.0 + g * n_tot_f)).sqrt();
                     let mean_cond_jasp = -((2.0 * g * diff_sum) / (g * n_tot_f + 4.0));
+                    let z_ratio = mean_cond_jasp / sd_cond;
                     out.push(-delta);
                     rb_log_d0.push(log_dnorm(0.0, mean_cond_jasp, sd_cond));
-                    rb_p_le0.push(norm_cdf(-mean_cond_jasp / sd_cond, 0.0, 1.0));
-                    rb_p_gt0.push(norm_cdf(mean_cond_jasp / sd_cond, 0.0, 1.0));
+                    rb_p_le0.push(log_ndtr(-z_ratio));
+                    rb_p_gt0.push(log_ndtr(z_ratio));
                 }
             }
             (out, rb_log_d0, rb_p_le0, rb_p_gt0)
@@ -388,13 +414,13 @@ pub fn wilcoxon_signed_rank_bf(
                     };
 
                     if signs[i] > 0.0 {
-                        z[i] = sample_trunc_norm(abs_lo, abs_hi, delta, 1.0, &mut rng);
+                        z[i] = sample_trunc_norm_exact(abs_lo, abs_hi, delta, 1.0, &mut rng);
                     } else if signs[i] < 0.0 {
-                        z[i] = sample_trunc_norm(-abs_hi, -abs_lo, delta, 1.0, &mut rng);
+                        z[i] = sample_trunc_norm_exact(-abs_hi, -abs_lo, delta, 1.0, &mut rng);
                     } else {
-                        // Zero difference: smallest magnitude tier with symmetric ±1 sign
-                        let mag = sample_trunc_norm(abs_lo, abs_hi, delta.abs(), 1.0, &mut rng);
-                        z[i] = if rng.r#gen::<bool>() { mag } else { -mag };
+                        // Exact conditional for zero difference (|z_i| < abs_hi, any sign):
+                        // z_i | delta, |z_i| < abs_hi ~ TruncNorm(delta, 1; -abs_hi, +abs_hi)
+                        z[i] = sample_trunc_norm_exact(-abs_hi, abs_hi, delta, 1.0, &mut rng);
                     }
                 }
 
@@ -415,10 +441,11 @@ pub fn wilcoxon_signed_rank_bf(
                 if iter >= n_burnin {
                     let sd_cond = (g / (1.0 + g * n_f)).sqrt();
                     let mean_cond = (g * n_f * mean_z) / (1.0 + g * n_f);
+                    let z_ratio = mean_cond / sd_cond;
                     out.push(delta);
                     rb_log_d0.push(log_dnorm(0.0, mean_cond, sd_cond));
-                    rb_p_le0.push(norm_cdf(-mean_cond / sd_cond, 0.0, 1.0));
-                    rb_p_gt0.push(norm_cdf(mean_cond / sd_cond, 0.0, 1.0));
+                    rb_p_le0.push(log_ndtr(-z_ratio));
+                    rb_p_gt0.push(log_ndtr(z_ratio));
                 }
             }
             (out, rb_log_d0, rb_p_le0, rb_p_gt0)

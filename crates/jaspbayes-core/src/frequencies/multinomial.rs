@@ -107,7 +107,10 @@ pub fn multinomial_bf(
     let mut categories = Vec::with_capacity(k);
     for i in 0..k {
         let ai = alphas[i] + counts[i] as f64;
-        let bi = (sum_xa - ai).max(1e-12);
+        let bi: f64 = (0..k)
+            .filter(|&j| j != i)
+            .map(|j| alphas[j] + counts[j] as f64)
+            .sum();
         let dist = Beta::new(ai, bi)
             .map_err(|e| BfError::Numerical(format!("Invalid marginal Beta: {e}")))?;
         categories.push(MultinomialCategorySummary {

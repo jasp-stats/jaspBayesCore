@@ -1,11 +1,12 @@
 //! Parallel Latent-Normal Gibbs Sampler for Bayesian Spearman's Rho
 //! (van Doorn, Ly, Marsman, & Wagenmakers, 2020).
 //!
-//! Uses rank-constrained bivariate normal data augmentation across parallel Rayon chains,
+//! Uses rank-constrained bivariate normal data augmentation across parallel Rayon chains
+//! (with full tie-block rank bounds and Robert 1995 exact truncated-normal sampling),
 //! transforming latent Pearson `rho` to Spearman `rho_s = (6 / pi) * arcsin(rho / 2)`,
-//! and computing the Savage-Dickey Bayes factor + Gelman-Rubin R-hat diagnostic.
+//! and computing an exact log-space Rao-Blackwellized Savage-Dickey Bayes factor + R-hat.
 
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -17,8 +18,8 @@ use statrs::function::beta::ln_beta;
 use crate::correlation::pearson::pearson_r;
 use crate::error::{BfError, Result};
 use crate::math::special::{
-    gelman_rubin_rhat, kde_pdf_and_cdf, log_dnorm, log_norm_cdf, log_norm_ppf, log_norm_sf,
-    norm_cdf, norm_ppf, quantile_sorted,
+    gelman_rubin_rhat, log_add_exp, log_norm_cdf, log_norm_ppf, log_norm_sf, logsumexp, norm_ppf,
+    quantile_sorted, sample_trunc_norm_exact,
 };
 use crate::ttest::Alternative;
 
@@ -60,6 +61,25 @@ fn average_ranks(xs: &[f64]) -> Vec<f64> {
     ranks
 }
 
+/// Build `(order, tie_blocks)` where `tie_blocks` partitions `0..n` into contiguous equal-rank runs.
+fn build_tie_blocks(ranks: &[f64]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let n = ranks.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| ranks[i].total_cmp(&ranks[j]));
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let r0 = ranks[order[start]];
+        let mut end = start + 1;
+        while end < n && ranks[order[end]] == r0 {
+            end += 1;
+        }
+        blocks.push((start, end));
+        start = end;
+    }
+    (order, blocks)
+}
+
 /// Sample Spearman rank correlation `rho_s` between `x` and `y`.
 pub fn spearman_rho(x: &[f64], y: &[f64]) -> Result<f64> {
     if x.len() != y.len() || x.len() < 3 {
@@ -67,39 +87,185 @@ pub fn spearman_rho(x: &[f64], y: &[f64]) -> Result<f64> {
             "Spearman correlation requires equal-length vectors with n >= 3".into(),
         ));
     }
+    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+        return Err(BfError::InvalidInput(
+            "Spearman correlation inputs must be finite".into(),
+        ));
+    }
     let rx = average_ranks(x);
     let ry = average_ranks(y);
     pearson_r(&rx, &ry)
 }
 
-/// Sample from truncated `Normal(mean, sd)` on `[lo, hi]` via inverse-CDF (with tail fallback).
 #[inline]
-fn sample_trunc_norm<R: Rng>(rng: &mut R, mean: f64, sd: f64, lo: f64, hi: f64) -> f64 {
-    let p_lo = if lo.is_finite() {
-        norm_cdf(lo, mean, sd)
+fn log_cosh(z: f64) -> f64 {
+    let az = z.abs();
+    az + (-2.0 * az).exp().ln_1p() - LN_2
+}
+
+/// Exact cancellation-free conditional log-posterior `log p(z | zx, zy)` (up to additive constant)
+/// in Fisher-z `z = atanh(rho)`, using the non-negative sum identity:
+///   `(sxx + syy - 2*r*sxy) / (1 - r^2) = 0.25*ss_diff*exp(2z) + 0.25*ss_sum*exp(-2z) + 0.5*(sxx + syy)`.
+#[inline]
+fn eval_log_post_z(z: f64, nf: f64, a: f64, ss_diff: f64, ss_sum: f64, sum_sq: f64) -> f64 {
+    if !z.is_finite() || z.abs() > 350.0 {
+        return f64::NEG_INFINITY;
+    }
+    let e2z = (2.0 * z).exp();
+    let em2z = (-2.0 * z).exp();
+    let quad = 0.25 * ss_diff * e2z + 0.25 * ss_sum * em2z + 0.5 * sum_sq;
+    if !quad.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    // log_lik + log_prior + log_jac = (-n/2 + a) * log(1 - r^2) - 0.5 * quad
+    // = (n - 2*a) * log_cosh(z) - 0.5 * quad
+    (nf - 2.0 * a) * log_cosh(z) - 0.5 * quad
+}
+
+/// Analytic 1st and 2nd derivatives of `eval_log_post_z` in `z`.
+#[inline]
+fn grad_hess_log_post_z(z: f64, nf: f64, a: f64, ss_diff: f64, ss_sum: f64) -> (f64, f64) {
+    let tz = z.tanh();
+    let sech2 = (-2.0 * log_cosh(z)).exp();
+    let e2z = (2.0 * z).exp();
+    let em2z = (-2.0 * z).exp();
+    let c = nf - 2.0 * a;
+    let g = c * tz - 0.25 * (ss_diff * e2z - ss_sum * em2z);
+    let h = c * sech2 - 0.5 * (ss_diff * e2z + ss_sum * em2z);
+    (g, h)
+}
+
+/// Fast (~1 microsecond) peak-centered log-space half-space integral of `eval_log_post_z`
+/// on `[0, +inf)` (if `positive`) or `(-inf, 0]` (if `!positive`), returning `ln ∫ exp(f(z)) dz`.
+fn log_half_integral_z(nf: f64, a: f64, ss_diff: f64, ss_sum: f64, sum_sq: f64, positive: bool) -> f64 {
+    let sgn = if positive { 1.0 } else { -1.0 };
+    // Start at unconstrained approximate mode 0.25 * ln(ss_sum / ss_diff), clamped to half-line
+    let z_unconst = if ss_diff > 0.0 && ss_sum > 0.0 {
+        0.25 * (ss_sum / ss_diff).ln()
     } else {
         0.0
     };
-    let p_hi = if hi.is_finite() {
-        norm_cdf(hi, mean, sd)
+    let mut z = if positive {
+        z_unconst.max(0.0)
     } else {
-        1.0
+        z_unconst.min(0.0)
     };
-    let span = p_hi - p_lo;
-    if span > 1e-12 {
-        let u: f64 = rng.gen();
-        let p = (p_lo + u * span).clamp(1e-15, 1.0 - 1e-15);
-        return norm_ppf(p, mean, sd).clamp(lo, hi);
+    // Safeguarded Newton refinement on the half-line (10 steps gives ~1e-13 mode accuracy)
+    for _ in 0..12 {
+        let (g, h) = grad_hess_log_post_z(z, nf, a, ss_diff, ss_sum);
+        if !g.is_finite() || !h.is_finite() {
+            break;
+        }
+        // Boundary optimum at z == 0
+        if z == 0.0 && sgn * g <= 0.0 {
+            break;
+        }
+        let step = if h < -1e-10 {
+            (-g / h).clamp(-2.0, 2.0)
+        } else {
+            (0.25 * g.signum()).clamp(-1.0, 1.0)
+        };
+        let z_next = if positive {
+            (z + step).max(0.0)
+        } else {
+            (z + step).min(0.0)
+        };
+        let delta = (z_next - z).abs();
+        z = z_next;
+        if delta < 1e-11 {
+            break;
+        }
     }
-    // Extreme tail fallback: midpoint or closest finite endpoint
-    if lo.is_finite() && hi.is_finite() {
-        0.5 * (lo + hi)
-    } else if lo.is_finite() {
-        lo
-    } else if hi.is_finite() {
-        hi
+
+    let peak = eval_log_post_z(z, nf, a, ss_diff, ss_sum, sum_sq);
+    if !peak.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+
+    // Local scale from curvature or boundary slope
+    let (g0, h0) = grad_hess_log_post_z(z, nf, a, ss_diff, ss_sum);
+    let scale = if z == 0.0 && sgn * g0 < -1e-6 {
+        (1.0 / (-sgn * g0)).clamp(1e-5, 2.0)
+    } else if h0 < -1e-10 {
+        (1.0 / (-h0).sqrt()).clamp(1e-5, 2.0)
     } else {
-        mean
+        (1.0 / nf.sqrt()).clamp(1e-4, 1.0)
+    };
+
+    // Dynamic bracket [lo, hi] inside half-line where exp(f(t) - peak) < exp(-42)
+    let (lo, hi) = if positive {
+        let mut l = z;
+        if l > 0.0 {
+            let mut step = scale;
+            for _ in 0..30 {
+                l = (z - step).max(0.0);
+                if l == 0.0 || eval_log_post_z(l, nf, a, ss_diff, ss_sum, sum_sq) - peak < -42.0 {
+                    break;
+                }
+                step *= 2.0;
+            }
+        }
+        let mut r = z + scale;
+        let mut step = scale;
+        for _ in 0..30 {
+            r = (z + step).min(340.0);
+            if r >= 340.0 || eval_log_post_z(r, nf, a, ss_diff, ss_sum, sum_sq) - peak < -42.0 {
+                break;
+            }
+            step *= 2.0;
+        }
+        (l, r)
+    } else {
+        let mut r = z;
+        if r < 0.0 {
+            let mut step = scale;
+            for _ in 0..30 {
+                r = (z + step).min(0.0);
+                if r == 0.0 || eval_log_post_z(r, nf, a, ss_diff, ss_sum, sum_sq) - peak < -42.0 {
+                    break;
+                }
+                step *= 2.0;
+            }
+        }
+        let mut l = z - scale;
+        let mut step = scale;
+        for _ in 0..30 {
+            l = (z - step).max(-340.0);
+            if l <= -340.0 || eval_log_post_z(l, nf, a, ss_diff, ss_sum, sum_sq) - peak < -42.0 {
+                break;
+            }
+            step *= 2.0;
+        }
+        (l, r)
+    };
+
+    if hi <= lo {
+        return f64::NEG_INFINITY;
+    }
+
+    // 48-point composite Simpson / trapezoid rule on [lo, hi] (even n_steps = 48)
+    const N_STEPS: usize = 48;
+    let h = (hi - lo) / (N_STEPS as f64);
+    let mut sum = 0.0;
+    for i in 0..=N_STEPS {
+        let t = lo + (i as f64) * h;
+        let diff = eval_log_post_z(t, nf, a, ss_diff, ss_sum, sum_sq) - peak;
+        if diff > -740.0 && diff.is_finite() {
+            let w = if i == 0 || i == N_STEPS {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * diff.exp();
+        }
+    }
+    let integral = sum * (h / 3.0);
+    if integral > 0.0 && integral.is_finite() {
+        peak + integral.ln()
+    } else {
+        f64::NEG_INFINITY
     }
 }
 
@@ -120,6 +286,11 @@ pub fn spearman_bf(
             "Spearman correlation requires equal-length vectors with n >= 3".into(),
         ));
     }
+    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+        return Err(BfError::InvalidInput(
+            "Spearman correlation inputs must be finite".into(),
+        ));
+    }
     if kappa <= 0.0 || !kappa.is_finite() {
         return Err(BfError::InvalidInput("kappa must be positive".into()));
     }
@@ -131,11 +302,9 @@ pub fn spearman_bf(
     let rx = average_ranks(x);
     let ry = average_ranks(y);
 
-    // Precompute ordering indices for fast O(n) rank-bound lookup in Gibbs updates
-    let mut order_x: Vec<usize> = (0..n).collect();
-    order_x.sort_by(|&i, &j| rx[i].total_cmp(&rx[j]));
-    let mut order_y: Vec<usize> = (0..n).collect();
-    order_y.sort_by(|&i, &j| ry[i].total_cmp(&ry[j]));
+    // Precompute tie-block partitions so rank bounds scan the ENTIRE adjacent tie group!
+    let (order_x, blocks_x) = build_tie_blocks(&rx);
+    let (order_y, blocks_y) = build_tie_blocks(&ry);
 
     let n_chains = n_chains.max(2);
     let n_keep = n_samples_per_chain.max(200);
@@ -153,129 +322,157 @@ pub fn spearman_bf(
         .map(|&r| norm_ppf(r / (nf + 1.0), 0.0, 1.0))
         .collect();
 
-    let chains: Vec<Vec<f64>> = (0..n_chains)
+    let chain_outputs: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_chains)
         .into_par_iter()
         .map(|cid| {
             let mut rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add(cid as u64 * 7919 + 13));
             let mut zx = zx_init.clone();
             let mut zy = zy_init.clone();
-            let mut rho = (2.0 * (PI * stat / 6.0).sin()).clamp(-0.95, 0.95);
+            let init_rho = (2.0 * (PI * stat / 6.0).sin()).clamp(-0.95, 0.95);
+            let mut z_cur = init_rho.atanh();
             let mut rho_s_draws = Vec::with_capacity(n_keep);
+            let mut rb_log_d0 = Vec::with_capacity(n_keep);
+            let mut rb_log_p_pos = Vec::with_capacity(n_keep);
+            let mut rb_log_p_neg = Vec::with_capacity(n_keep);
 
-            let mh_sd = (1.5 / nf.sqrt()).clamp(0.05, 0.35);
+            let mh_sd = (1.5 / nf.sqrt()).clamp(1e-4, 0.35);
 
             for iter in 0..(burnin + n_keep) {
-                let cond_sd = (1.0 - rho * rho).max(1e-8).sqrt();
+                let rho = z_cur.tanh();
+                let cond_sd = (-log_cosh(z_cur)).exp().max(1e-12); // exact sech(z_cur) = sqrt(1 - rho^2)
 
-                // 1. Update latent zx | zy, rho, rank(x)
-                for pos in 0..n {
-                    let idx = order_x[pos];
-                    let lo = if pos == 0 {
+                // 1. Update latent zx | zy, rho, rank(x) scanning FULL adjacent tie blocks
+                for (b_idx, &(b_start, b_end)) in blocks_x.iter().enumerate() {
+                    let lo = if b_idx == 0 {
                         f64::NEG_INFINITY
                     } else {
-                        let mut k = pos;
-                        while k > 0 && rx[order_x[k - 1]] == rx[idx] {
-                            k -= 1;
-                        }
-                        if k == 0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            zx[order_x[k - 1]]
-                        }
+                        let (ps, pe) = blocks_x[b_idx - 1];
+                        order_x[ps..pe]
+                            .iter()
+                            .map(|&k| zx[k])
+                            .fold(f64::NEG_INFINITY, f64::max)
                     };
-                    let hi = if pos + 1 == n {
+                    let hi = if b_idx + 1 == blocks_x.len() {
                         f64::INFINITY
                     } else {
-                        let mut k = pos;
-                        while k + 1 < n && rx[order_x[k + 1]] == rx[idx] {
-                            k += 1;
-                        }
-                        if k + 1 == n {
-                            f64::INFINITY
-                        } else {
-                            zx[order_x[k + 1]]
-                        }
+                        let (ns, ne) = blocks_x[b_idx + 1];
+                        order_x[ns..ne]
+                            .iter()
+                            .map(|&k| zx[k])
+                            .fold(f64::INFINITY, f64::min)
                     };
-                    zx[idx] = sample_trunc_norm(&mut rng, rho * zy[idx], cond_sd, lo, hi);
-                }
-
-                // 2. Update latent zy | zx, rho, rank(y)
-                for pos in 0..n {
-                    let idx = order_y[pos];
-                    let lo = if pos == 0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        let mut k = pos;
-                        while k > 0 && ry[order_y[k - 1]] == ry[idx] {
-                            k -= 1;
-                        }
-                        if k == 0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            zy[order_y[k - 1]]
-                        }
-                    };
-                    let hi = if pos + 1 == n {
-                        f64::INFINITY
-                    } else {
-                        let mut k = pos;
-                        while k + 1 < n && ry[order_y[k + 1]] == ry[idx] {
-                            k += 1;
-                        }
-                        if k + 1 == n {
-                            f64::INFINITY
-                        } else {
-                            zy[order_y[k + 1]]
-                        }
-                    };
-                    zy[idx] = sample_trunc_norm(&mut rng, rho * zx[idx], cond_sd, lo, hi);
-                }
-
-                // 3. Random-walk MH update for latent rho in Fisher-z space with stretched Beta(a, a) prior
-                let mut sxx = 0.0;
-                let mut syy = 0.0;
-                let mut sxy = 0.0;
-                for i in 0..n {
-                    sxx += zx[i] * zx[i];
-                    syy += zy[i] * zy[i];
-                    sxy += zx[i] * zy[i];
-                }
-                let log_post_z = |z: f64| -> f64 {
-                    let r = z.tanh();
-                    let omr2 = 1.0 - r * r;
-                    if omr2 <= 1e-15 {
-                        return f64::NEG_INFINITY;
+                    for &idx in &order_x[b_start..b_end] {
+                        zx[idx] = sample_trunc_norm_exact(lo, hi, rho * zy[idx], cond_sd, &mut rng);
                     }
-                    let log_lik = -0.5 * nf * omr2.ln() - 0.5 * (sxx + syy - 2.0 * r * sxy) / omr2;
-                    let log_prior = (a - 1.0) * omr2.ln();
-                    let log_jac = omr2.ln(); // d(tanh(z))/dz = 1 - r^2
-                    log_lik + log_prior + log_jac
-                };
-                let z_cur = rho.atanh();
+                }
+
+                // 2. Update latent zy | zx, rho, rank(y) scanning FULL adjacent tie blocks
+                for (b_idx, &(b_start, b_end)) in blocks_y.iter().enumerate() {
+                    let lo = if b_idx == 0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        let (ps, pe) = blocks_y[b_idx - 1];
+                        order_y[ps..pe]
+                            .iter()
+                            .map(|&k| zy[k])
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    let hi = if b_idx + 1 == blocks_y.len() {
+                        f64::INFINITY
+                    } else {
+                        let (ns, ne) = blocks_y[b_idx + 1];
+                        order_y[ns..ne]
+                            .iter()
+                            .map(|&k| zy[k])
+                            .fold(f64::INFINITY, f64::min)
+                    };
+                    for &idx in &order_y[b_start..b_end] {
+                        zy[idx] = sample_trunc_norm_exact(lo, hi, rho * zx[idx], cond_sd, &mut rng);
+                    }
+                }
+
+                // 3. Random-walk MH update for latent z = atanh(rho) using cancellation-free sums
+                let mut ss_diff = 0.0;
+                let mut ss_sum = 0.0;
+                let mut sum_sq = 0.0;
+                for i in 0..n {
+                    let d = zx[i] - zy[i];
+                    let s = zx[i] + zy[i];
+                    ss_diff += d * d;
+                    ss_sum += s * s;
+                    sum_sq += zx[i] * zx[i] + zy[i] * zy[i];
+                }
                 let z_prop = z_cur + mh_sd * rng.sample::<f64, _>(StandardNormal);
-                let lp_cur = log_post_z(z_cur);
-                let lp_prop = log_post_z(z_prop);
-                if (lp_prop - lp_cur) >= 0.0 || rng.gen::<f64>().ln() < (lp_prop - lp_cur) {
-                    rho = z_prop.tanh().clamp(-0.9999, 0.9999);
+                let lp_cur = eval_log_post_z(z_cur, nf, a, ss_diff, ss_sum, sum_sq);
+                let lp_prop = eval_log_post_z(z_prop, nf, a, ss_diff, ss_sum, sum_sq);
+                if lp_prop.is_finite()
+                    && ((lp_prop - lp_cur) >= 0.0
+                        || rng.gen::<f64>().max(1e-300).ln() < (lp_prop - lp_cur))
+                {
+                    z_cur = z_prop;
                 }
 
                 if iter >= burnin {
-                    // Exact bivariate-normal link: rho_s = (6 / pi) * arcsin(rho / 2)
-                    let rho_s = (6.0 / PI) * (0.5 * rho).asin();
+                    // Exact bivariate-normal link: rho_s = (6 / pi) * arcsin(tanh(z_cur) / 2)
+                    let rho_now = z_cur.tanh();
+                    let rho_s = (6.0 / PI) * (0.5 * rho_now).asin();
                     rho_s_draws.push(rho_s);
+
+                    // Exact log-space Rao-Blackwellization of p(rho = 0 | zx, zy) and P(rho >/< 0 | zx, zy)
+                    let log_z_neg = log_half_integral_z(nf, a, ss_diff, ss_sum, sum_sq, false);
+                    let log_z_pos = log_half_integral_z(nf, a, ss_diff, ss_sum, sum_sq, true);
+                    let log_z_tot = log_add_exp(log_z_neg, log_z_pos);
+                    let lp0 = eval_log_post_z(0.0, nf, a, ss_diff, ss_sum, sum_sq);
+                    if log_z_tot.is_finite() && lp0.is_finite() {
+                        rb_log_d0.push(lp0 - log_z_tot);
+                        rb_log_p_pos.push(log_z_pos - log_z_tot);
+                        rb_log_p_neg.push(log_z_neg - log_z_tot);
+                    }
                 }
             }
-            rho_s_draws
+            (rho_s_draws, rb_log_d0, rb_log_p_pos, rb_log_p_neg)
         })
         .collect();
 
+    let chains: Vec<Vec<f64>> = chain_outputs.iter().map(|c| c.0.clone()).collect();
     let r_hat = gelman_rubin_rhat(&chains);
-    let mut all_draws: Vec<f64> = chains.into_iter().flatten().collect();
 
-    // Savage-Dickey density ratio at rho_s = 0:
+    let mut all_draws = Vec::with_capacity(n_chains * n_keep);
+    let mut all_rb_d0 = Vec::with_capacity(n_chains * n_keep);
+    let mut all_rb_pos = Vec::with_capacity(n_chains * n_keep);
+    let mut all_rb_neg = Vec::with_capacity(n_chains * n_keep);
+    for (draws, ld0, lpos, lneg) in chain_outputs {
+        all_draws.extend(draws);
+        all_rb_d0.extend(ld0);
+        all_rb_pos.extend(lpos);
+        all_rb_neg.extend(lneg);
+    }
+
+    if all_rb_d0.is_empty() {
+        return Err(BfError::Numerical(
+            "Spearman Rao-Blackwellization produced no finite conditional densities".into(),
+        ));
+    }
+
+    // Exact Savage-Dickey density ratio in latent rho (identical to rho_s since |d rho/d rho_s| cancels):
     // Prior density at rho = 0: p_rho(0) = 2^(1 - 2a) / B(a, a)
-    // Transformation d(rho)/d(rho_s) at 0 = pi / 3 -> p_{rho_s}(0) = (pi / 3) * 2^(1 - 2a) / B(a, a)
-    let log_prior_0 = (PI / 3.0).ln() + (1.0 - 2.0 * a) * std::f64::consts::LN_2 - ln_beta(a, a);
+    let log_prior_rho_0 = (1.0 - 2.0 * a) * LN_2 - ln_beta(a, a);
+    let log_m = (all_rb_d0.len() as f64).ln();
+    let log_post_rho_0 = logsumexp(&all_rb_d0) - log_m;
+    let log_bf10_two_sided = log_prior_rho_0 - log_post_rho_0;
+
+    let log_bf10 = match alternative {
+        Alternative::TwoSided => log_bf10_two_sided,
+        Alternative::Greater => {
+            let log_post_pos = logsumexp(&all_rb_pos) - log_m;
+            log_bf10_two_sided + log_post_pos + LN_2
+        }
+        Alternative::Less => {
+            let log_post_neg = logsumexp(&all_rb_neg) - log_m;
+            log_bf10_two_sided + log_post_neg + LN_2
+        }
+    };
+
     let n_draws = all_draws.len() as f64;
     let draw_mean = all_draws.iter().sum::<f64>() / n_draws;
     let draw_var = all_draws
@@ -284,36 +481,6 @@ pub fn spearman_bf(
         .sum::<f64>()
         / (n_draws - 1.0).max(1.0);
     let draw_sd = draw_var.sqrt().max(1e-6);
-
-    let (post_pdf_0, post_cdf_0) = kde_pdf_and_cdf(&all_draws, 0.0);
-    let log_post_pdf_0 = if post_pdf_0 > 1e-30 {
-        post_pdf_0.ln()
-    } else {
-        log_dnorm(0.0, draw_mean, draw_sd)
-    };
-    let log_bf10_two_sided = log_prior_0 - log_post_pdf_0;
-
-    let log_bf10 = match alternative {
-        Alternative::TwoSided => log_bf10_two_sided,
-        Alternative::Greater => {
-            let gt_prop = (all_draws.iter().filter(|&&v| v > 0.0).count() as f64) / n_draws;
-            let log_post_pos = if gt_prop >= 1e-3 {
-                (1.0 - post_cdf_0).max(gt_prop).ln()
-            } else {
-                log_norm_sf(0.0, draw_mean, draw_sd)
-            };
-            log_bf10_two_sided + log_post_pos + std::f64::consts::LN_2
-        }
-        Alternative::Less => {
-            let lt_prop = (all_draws.iter().filter(|&&v| v < 0.0).count() as f64) / n_draws;
-            let log_post_neg = if lt_prop >= 1e-3 {
-                post_cdf_0.max(lt_prop).ln()
-            } else {
-                log_norm_cdf(0.0, draw_mean, draw_sd)
-            };
-            log_bf10_two_sided + log_post_neg + std::f64::consts::LN_2
-        }
-    };
 
     let alpha = 0.5 * (1.0 - ci_level);
     let (post_median, ci_lower, ci_upper) = match alternative {

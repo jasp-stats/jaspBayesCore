@@ -10,9 +10,13 @@ pub mod spearman;
 
 use serde::{Deserialize, Serialize};
 
-pub use kendall::{kendall_bf, kendall_bf_from_stat, kendall_tau_b};
+pub use kendall::{
+    kendall_bf, kendall_bf_from_stat, kendall_robustness_curve, kendall_sequential_at,
+    kendall_tau_b,
+};
 pub use pearson::{
     pearson_bf, pearson_bf_from_stat, pearson_r, pearson_robustness_curve, pearson_sequential,
+    pearson_sequential_at,
 };
 pub use spearman::{spearman_bf, spearman_rho, SpearmanResult};
 

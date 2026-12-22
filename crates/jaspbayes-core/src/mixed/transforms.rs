@@ -11,18 +11,21 @@ use crate::mixed::families::logistic;
 
 /// Forward + log-Jacobian for Stan's stick-breaking simplex transform `y in R^{q-1} -> pi in Delta^{q-1}`.
 ///
-/// Writes `pi` (length `q`), `z` (length `q-1`), and `rem` (length `q-1`, remaining stick before `k`).
+/// Writes `pi` (length `q`), `z` (length `q-1`), `one_m` (`1 - z` computed cancellation-free via
+/// `logistic(-shift)`), and `rem` (length `q-1`, remaining stick before `k`).
 /// Returns `log |det J| + log Dirichlet(pi | conc)` (up to additive constant).
 pub fn simplex_forward(
     y: &[f64],
     conc: f64,
     pi: &mut [f64],
     z_out: &mut [f64],
+    one_m_out: &mut [f64],
     rem_out: &mut [f64],
 ) -> f64 {
     let q = pi.len();
     debug_assert_eq!(y.len(), q - 1);
     debug_assert_eq!(z_out.len(), q - 1);
+    debug_assert_eq!(one_m_out.len(), q - 1);
     debug_assert_eq!(rem_out.len(), q - 1);
 
     let mut rem = 1.0;
@@ -34,6 +37,7 @@ pub fn simplex_forward(
         let one_m = logistic(-shift);
         rem_out[k] = rem;
         z_out[k] = zk;
+        one_m_out[k] = one_m;
         pi[k] = rem * zk;
         rem *= one_m;
         // Stable log(zk) and log(1 - zk)
@@ -51,48 +55,34 @@ pub fn simplex_forward(
     }
     pi[q - 1] = rem;
 
-    // Dirichlet(conc, ..., conc): sum_k (conc - 1) * log(pi_k)
-    let mut log_prior = 0.0;
-    if (conc - 1.0).abs() > 0.0 {
-        for &pk in pi.iter() {
-            log_prior += (conc - 1.0) * pk.max(1e-300).ln();
-        }
-    }
-    log_jac + log_prior
+    // Exact analytic identity: sum_i log(pi_i) == sum_{k=0}^{q-2} [log(z_k) + (q-1-k)*log(1-z_k)] == log_jac!
+    // Hence log|det J| + log Dirichlet(pi | conc) = conc * log_jac (zero pi.ln() underflow!).
+    conc * log_jac
 }
 
 /// Exact reverse-mode VJP for `simplex_forward`.
 ///
-/// Accumulates `d/dy_k [ L(pi) + log|det J| + log Dirichlet(pi | conc) ]` into `grad_y`.
+/// Accumulates `d/dy_k [ L(pi) + log|det J| + log Dirichlet(pi | conc) ]` into `grad_y`
+/// without any `1 / pi_k` division or `1 - z_k` cancellation.
 pub fn simplex_backward(
     z: &[f64],
+    one_m: &[f64],
     rem: &[f64],
-    pi: &[f64],
     conc: f64,
     grad_pi_in: &[f64],
     grad_y: &mut [f64],
 ) {
-    let q = pi.len();
-    // Fold Dirichlet derivative (conc - 1) / pi_k into upstream grad_pi
-    let dir_c = conc - 1.0;
-    let gp = |k: usize| -> f64 {
-        if dir_c != 0.0 {
-            grad_pi_in[k] + dir_c / pi[k].max(1e-300)
-        } else {
-            grad_pi_in[k]
-        }
-    };
-
-    let mut s_next = gp(q - 1);
+    let q = grad_pi_in.len();
+    let mut s_next = grad_pi_in[q - 1];
     for k in (0..(q - 1)).rev() {
-        let gk = gp(k);
+        let gk = grad_pi_in[k];
         let zk = z[k];
-        let one_m = 1.0 - zk;
+        let om = one_m[k];
         let d_zk = rem[k] * (gk - s_next);
-        s_next = zk * gk + one_m * s_next;
-        // d(log_jac)/dy_k = (1 - z_k) - (q - 1 - k) * z_k
-        let d_jac = one_m - ((q - 1 - k) as f64) * zk;
-        grad_y[k] += d_zk * zk * one_m + d_jac;
+        s_next = zk * gk + om * s_next;
+        // Exact d/dy_k [conc * (log(z_k) + (q - 1 - k) * log(1 - z_k))] = conc * ((1 - z_k) - (q - 1 - k) * z_k)
+        let d_jac_prior = conc * (om - ((q - 1 - k) as f64) * zk);
+        grad_y[k] += d_zk * zk * om + d_jac_prior;
     }
 }
 
@@ -118,12 +108,14 @@ pub fn corr_cholesky_forward(
     eta: f64,
     l_out: &mut [f64],
     z_out: &mut [f64],
+    one_mz2_out: &mut [f64],
     s_out: &mut [f64],
 ) -> f64 {
     let m = corr_cholesky_dim(q);
     debug_assert_eq!(u.len(), m);
     debug_assert_eq!(l_out.len(), q * q);
     debug_assert_eq!(z_out.len(), m);
+    debug_assert_eq!(one_mz2_out.len(), m);
     debug_assert_eq!(s_out.len(), m);
 
     l_out.fill(0.0);
@@ -145,6 +137,7 @@ pub fn corr_cholesky_forward(
             let one_mz2 = log_1mz2.exp();
 
             z_out[idx] = zij;
+            one_mz2_out[idx] = one_mz2;
             s_out[idx] = s;
             l_out[i * q + j] = zij * s.sqrt();
             s *= one_mz2;
@@ -165,11 +158,13 @@ pub fn corr_cholesky_forward(
 /// Exact reverse-mode VJP for `corr_cholesky_forward`.
 ///
 /// Accumulates `d/du [ L(L_R) + log|det J_corr| + log LKJCholesky(L_R | eta) ]` into `grad_u`.
+#[allow(clippy::too_many_arguments)]
 pub fn corr_cholesky_backward(
     q: usize,
     eta: f64,
     l_mat: &[f64],
     z_cpc: &[f64],
+    one_mz2_buf: &[f64],
     s_rem: &[f64],
     grad_l: &[f64],
     grad_u: &mut [f64],
@@ -190,7 +185,7 @@ pub fn corr_cholesky_backward(
             let zij = z_cpc[idx];
             let sj = s_rem[idx];
             let sqrt_sj = sj.sqrt();
-            let one_mz2 = 1.0 - zij * zij;
+            let one_mz2 = one_mz2_buf[idx];
             let gl_ij = grad_l[i * q + j];
 
             let grad_z = gl_ij * sqrt_sj - 2.0 * grad_s * sj * zij;
@@ -243,9 +238,11 @@ pub struct DecovCache {
     pub tau: f64,
     pub pi: Vec<f64>,
     pub simplex_z: Vec<f64>,
+    pub simplex_one_m: Vec<f64>,
     pub simplex_rem: Vec<f64>,
     pub l_corr: Vec<f64>,
     pub corr_z: Vec<f64>,
+    pub corr_one_mz2: Vec<f64>,
     pub corr_s: Vec<f64>,
     /// Final lower-triangular Cholesky factor `theta_L = disp * diag(sd_rel) * L_R` (`q x q`, row-major),
     /// where `sd_rel[k] = tau * sqrt(q * pi[k])`.
@@ -262,9 +259,11 @@ impl DecovCache {
             tau: 1.0,
             pi: vec![1.0; q],
             simplex_z: vec![0.0; q.saturating_sub(1)],
+            simplex_one_m: vec![0.0; q.saturating_sub(1)],
             simplex_rem: vec![0.0; q.saturating_sub(1)],
             l_corr: vec![0.0; q * q],
             corr_z: vec![0.0; m],
+            corr_one_mz2: vec![0.0; m],
             corr_s: vec![0.0; m],
             theta_l: vec![0.0; q * q],
             sd_rel: vec![0.0; q],
@@ -314,6 +313,7 @@ pub fn decov_forward(
         prior.concentration,
         &mut cache.pi,
         &mut cache.simplex_z,
+        &mut cache.simplex_one_m,
         &mut cache.simplex_rem,
     );
     lp += corr_cholesky_forward(
@@ -322,8 +322,15 @@ pub fn decov_forward(
         prior.regularization,
         &mut cache.l_corr,
         &mut cache.corr_z,
+        &mut cache.corr_one_mz2,
         &mut cache.corr_s,
     );
+
+    if cache.pi.iter().any(|&p| p <= 1e-300 || !p.is_finite())
+        || (0..q).any(|i| cache.l_corr[i * q + i] <= 1e-300 || !cache.l_corr[i * q + i].is_finite())
+    {
+        return None;
+    }
 
     let q_f = q as f64;
     cache.theta_l.fill(0.0);
@@ -393,8 +400,8 @@ pub fn decov_backward(
     let (grad_y, grad_uc) = grad_u[1..].split_at_mut(q - 1);
     simplex_backward(
         &cache.simplex_z,
+        &cache.simplex_one_m,
         &cache.simplex_rem,
-        &cache.pi,
         prior.concentration,
         &grad_pi,
         grad_y,
@@ -404,6 +411,7 @@ pub fn decov_backward(
         prior.regularization,
         &cache.l_corr,
         &cache.corr_z,
+        &cache.corr_one_mz2,
         &cache.corr_s,
         &grad_l_corr,
         grad_uc,
@@ -426,20 +434,22 @@ mod tests {
             let eval = |yv: &[f64]| -> f64 {
                 let mut pi = vec![0.0; q];
                 let mut z = vec![0.0; q - 1];
+                let mut om = vec![0.0; q - 1];
                 let mut rem = vec![0.0; q - 1];
-                let lp = simplex_forward(yv, conc, &mut pi, &mut z, &mut rem);
+                let lp = simplex_forward(yv, conc, &mut pi, &mut z, &mut om, &mut rem);
                 let obj: f64 = pi.iter().zip(&weights).map(|(p, w)| p * w).sum();
                 lp + obj
             };
 
             let mut pi = vec![0.0; q];
             let mut z = vec![0.0; q - 1];
+            let mut om = vec![0.0; q - 1];
             let mut rem = vec![0.0; q - 1];
-            let _ = simplex_forward(&y, conc, &mut pi, &mut z, &mut rem);
+            let _ = simplex_forward(&y, conc, &mut pi, &mut z, &mut om, &mut rem);
             assert!((pi.iter().sum::<f64>() - 1.0).abs() < 1e-14);
 
             let mut grad_y = vec![0.0; q - 1];
-            simplex_backward(&z, &rem, &pi, conc, &weights, &mut grad_y);
+            simplex_backward(&z, &om, &rem, conc, &weights, &mut grad_y);
 
             let eps = 1e-6;
             for k in 0..(q - 1) {

@@ -217,6 +217,11 @@ impl CompiledMixedModel {
         }
 
         let n_obs = data.n_rows();
+        if n_obs < 2 {
+            return Err(BfError::InsufficientData(
+                "Mixed model requires at least 2 observations".into(),
+            ));
+        }
 
         // 1. Validate & extract response `y` and optional `trials`
         let (y, trials) = validate_response(data, config.family, config.trials_col.as_deref())?;
@@ -378,10 +383,16 @@ impl CompiledMixedModel {
                 }
             };
             let n_groups = group_levels.len();
-            if n_groups == n_obs {
+            if n_groups < 2 {
                 return Err(BfError::Design(format!(
-                    "Random-effect grouping factor '{}' has as many levels ({}) as observations",
+                    "Random-effect grouping factor '{}' must have at least 2 levels (got {})",
                     re.group_var, n_groups
+                )));
+            }
+            if n_groups >= n_obs {
+                return Err(BfError::Design(format!(
+                    "Random-effect grouping factor '{}' has as many levels ({}) as observations ({})",
+                    re.group_var, n_groups, n_obs
                 )));
             }
 
@@ -601,6 +612,11 @@ fn validate_response(
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let n = data.n_rows();
     let y = &data.y;
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(BfError::InvalidInput(
+            "Response values must all be finite".into(),
+        ));
+    }
 
     match family {
         Family::Gaussian => Ok((y.clone(), vec![1.0; n])),
@@ -634,7 +650,7 @@ fn validate_response(
             };
             if trials
                 .iter()
-                .any(|&t| t <= 0.0 || (t - t.round()).abs() > 1e-6)
+                .any(|&t| !t.is_finite() || t <= 0.0 || (t - t.round()).abs() > 1e-6)
             {
                 return Err(BfError::InvalidInput(
                     "Binomial trials must be positive integers".into(),

@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BfError, Result};
+use crate::math::special::log_add_exp;
 use crate::mixed::families::{eval_obs, Family, Link};
 use crate::mixed::model::{DecodedDrawParams, ProgressCallback};
 use crate::mixed::model_spec::CompiledMixedModel;
@@ -67,10 +68,15 @@ pub fn compute_waic_and_loo(log_lik: &[Vec<f64>]) -> FitStats {
         for d in 0..s {
             col[d] = log_lik[d][i];
         }
-        // WAIC pointwise
+        // WAIC pointwise (guard non-finite log-likelihood draws cleanly)
+        let all_finite = col.iter().all(|x| x.is_finite());
         let lppd = log_sum_exp(&col) - log_s;
-        let mean_ll = col.iter().sum::<f64>() / (s as f64);
-        let var_ll = col.iter().map(|&x| (x - mean_ll).powi(2)).sum::<f64>() / ((s - 1) as f64);
+        let var_ll = if all_finite {
+            let mean_ll = col.iter().sum::<f64>() / (s as f64);
+            col.iter().map(|&x| (x - mean_ll).powi(2)).sum::<f64>() / ((s - 1) as f64)
+        } else {
+            f64::NAN
+        };
         lppd_i[i] = lppd;
         p_waic_i[i] = var_ll;
         elpd_waic_i[i] = lppd - var_ll;
@@ -275,9 +281,14 @@ pub fn compute_waic_and_loo_streaming(
                     }
                 }
 
+                let all_finite = col.iter().all(|x| x.is_finite());
                 let lppd = log_sum_exp(&col) - log_s;
-                let mean_ll = col.iter().sum::<f64>() / sf;
-                let var_ll = col.iter().map(|&x| (x - mean_ll).powi(2)).sum::<f64>() / sf_m1;
+                let var_ll = if all_finite {
+                    let mean_ll = col.iter().sum::<f64>() / sf;
+                    col.iter().map(|&x| (x - mean_ll).powi(2)).sum::<f64>() / sf_m1
+                } else {
+                    f64::NAN
+                };
                 let elpd_waic_v = lppd - var_ll;
                 let (elpd_loo_v, k_hat) = psis_loo_single_obs_into(&col, &mut psis_scratch);
                 out.push((lppd, var_ll, elpd_waic_v, elpd_loo_v, k_hat));
@@ -385,8 +396,14 @@ fn psis_loo_single_obs(ll: &[f64]) -> (f64, f64) {
 /// to isolate the top `M` tail weights without sorting all `S` draws.
 fn psis_loo_single_obs_into(ll: &[f64], sc: &mut PsisScratch) -> (f64, f64) {
     let s = ll.len();
+    if ll.iter().any(|x| x.is_nan()) {
+        return (f64::NAN, f64::NAN);
+    }
+    if ll.iter().any(|x| !x.is_finite()) {
+        return (f64::NAN, f64::INFINITY);
+    }
     sc.lw.resize(s, 0.0);
-    // Raw log importance ratios: lw_d = -ll_d, shifted by max for numerical stability
+    // Raw log importance ratios: lw_d = -ll_d, shifted by max so max(lw) == 0.0
     let mut max_lw = f64::NEG_INFINITY;
     for (dst, &x) in sc.lw.iter_mut().zip(ll.iter()) {
         let v = -x;
@@ -420,11 +437,25 @@ fn psis_loo_single_obs_into(ll: &[f64], sc: &mut PsisScratch) -> (f64, f64) {
     let lw_cutoff = lw_ref[sc.order[cutoff_idx]];
     sc.order[(s - m)..s].sort_unstable_by(|&a, &b| lw_ref[a].total_cmp(&lw_ref[b]));
 
-    // Tail exceedances on the exp scale: x_j = exp(lw_j - lw_cutoff) - 1 >= 0
+    // Constant-weight guard: all top M+1 weights identical => zero tail variance (k_hat = 0.0)
+    if (0.0 - lw_cutoff).abs() < 1e-12 {
+        let lse_w = log_sum_exp(&sc.lw);
+        let lse_num = log_sum_exp_weighted(&sc.lw, ll);
+        return (lse_num - lse_w, 0.0);
+    }
+
+    // Tail exceedances normalized by max_lw = 0.0: x_j = exp(lw_j) - exp(lw_cutoff) in [0, 1].
+    // Uses exp(lw_cutoff) * expm1(diff) when safe to preserve precision for tiny diff,
+    // and exp(lw_j) - exp(lw_cutoff) for huge diff > 500 (never overflows even when diff = 1000!).
+    let exp_cutoff = lw_cutoff.exp();
     sc.tail.clear();
     for &idx in &sc.order[(s - m)..s] {
         let diff = sc.lw[idx] - lw_cutoff;
-        let exc = diff.exp_m1();
+        let exc = if diff <= 500.0 && lw_cutoff > -500.0 {
+            exp_cutoff * diff.exp_m1()
+        } else {
+            sc.lw[idx].exp() - exp_cutoff
+        };
         if exc >= 0.0 && exc.is_finite() {
             sc.tail.push(exc);
         }
@@ -432,17 +463,22 @@ fn psis_loo_single_obs_into(ll: &[f64], sc: &mut PsisScratch) -> (f64, f64) {
 
     let k_hat = if sc.tail.len() < 5 {
         f64::NAN
-    } else if (sc.tail[sc.tail.len() - 1] - sc.tail[0]).abs() < 1e-12 {
-        f64::INFINITY
+    } else if (sc.tail[sc.tail.len() - 1] - sc.tail[0]).abs() < 1e-15 {
+        0.0
     } else {
         let (k, sigma) = gpdfit_zhang_stephens(&sc.tail);
         if k.is_finite() && sigma.is_finite() && sigma > 0.0 {
             // Replace the top M log-weights in place with expected order statistics of GPD(k, sigma)
+            // Back-transform on the max_lw=0 scale: new_lw = log(exp(lw_cutoff) + q)
             let mf = m as f64;
             for (j, &idx) in sc.order[(s - m)..s].iter().enumerate() {
                 let p = ((j as f64) + 0.5) / mf;
                 let q = gpd_inv_cdf(p, k, sigma);
-                let new_lw = (lw_cutoff + (1.0 + q).ln()).min(0.0); // truncated at max_lw (0.0)
+                let new_lw = if q > 0.0 && q.is_finite() {
+                    log_add_exp(lw_cutoff, q.ln()).min(0.0)
+                } else {
+                    lw_cutoff
+                };
                 sc.lw[idx] = new_lw;
             }
             k
@@ -482,31 +518,10 @@ fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
     let x_q25 = x_sorted[q25_idx].max(1e-15);
     let x_max = x_sorted[n - 1].max(1e-15);
 
-    // Prior scale b_grid from Zhang & Stephens (2009) / loo:::gpdfit
-    let b_prior = 1.0 / x_max;
-    let mut theta = Vec::with_capacity(m_grid);
-    for j in 1..=m_grid {
-        let q = ((j as f64) - 0.5) / (m_grid as f64);
-        let t = b_prior + (1.0 - q.sqrt()) / (3.0 * x_q25);
-        theta.push(t);
-    }
-
-    // Profile log-likelihood l(theta) = -n * (log(b/k) + k + 1) where k = -mean(log(1 - theta*x))
-    // Wait: Zhang & Stephens use parameterization b = theta = -k / sigma, so:
-    //   k(theta) = - (1/n) * sum_i log(1 - theta * x_i)  (note: positive k means heavy tail -> theta < 0?
-    //   Let's use the exact loo:::gpdfit convention where theta = k / sigma > 0 and log1p(theta * x)!)
-    // Let's verify: for GPD with shape k > 0 (heavy tail, typical in importance sampling!):
-    //   f(x) = (1/sigma) * (1 + k*x/sigma)^(-1/k - 1).
-    // Let theta = k / sigma > 0. Then log f(x) = log(theta) - log(k) - (1/k + 1)*log(1 + theta*x).
-    // Maximizing over k for fixed theta gives k_hat(theta) = (1/n) * sum log(1 + theta * x_i) > 0,
-    // and profile log-likelihood:
-    //   L(theta) = n * (log(theta / k_hat) - k_hat - 1).
-    // Note: Zhang & Stephens (2009) allow theta in (-1/x_max, +inf) with `theta_j = 1/x_max - ...`,
-    // where our `theta_pos = -theta_ZS` covers k > 0 and k < 0 cleanly! Let's use the exact
-    // loo:::gpdfit grid covering both k < 0 and k > 0:
-    //   bs = 1/x_max + (1 - sqrt(m / (j - 0.5))) / (3 * x_q25)  with k = -mean(log(1 - b * x))!
+    // Exact loo:::gpdfit grid covering both k < 0 and k > 0:
+    //   bs = 1/x_max + (1 - sqrt(m / (j - 0.5))) / (3 * x_q25)  with k = mean(log1p(-b * x))
     let mf = m_grid as f64;
-    theta.clear();
+    let mut theta = Vec::with_capacity(m_grid);
     for j in 1..=m_grid {
         let b = (1.0 / x_max) + (1.0 - (mf / ((j as f64) - 0.5)).sqrt()) / (3.0 * x_q25);
         theta.push(b);
@@ -517,12 +532,12 @@ fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
         let mut sum_log = 0.0;
         let mut valid = true;
         for &xi in x_sorted {
-            let arg = 1.0 - b * xi;
-            if arg <= 0.0 {
+            let bx = b * xi;
+            if bx >= 1.0 || !bx.is_finite() {
                 valid = false;
                 break;
             }
-            sum_log += arg.ln();
+            sum_log += (-bx).ln_1p();
         }
         if !valid {
             continue;
@@ -559,9 +574,23 @@ fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
         .sum::<f64>()
         / w_sum;
 
+    if !b_hat.is_finite() || b_hat.abs() < 1e-12 {
+        let mean_x = x_sorted.iter().sum::<f64>() / nf;
+        let prior_n = 10.0;
+        let k_shrunk = (prior_n * 0.5) / (nf + prior_n);
+        return (k_shrunk, mean_x);
+    }
+
     let mut k_hat = x_sorted
         .iter()
-        .map(|&xi| (1.0 - b_hat * xi).max(1e-300).ln())
+        .map(|&xi| {
+            let bx = b_hat * xi;
+            if bx >= 1.0 {
+                (1e-300_f64).ln()
+            } else {
+                (-bx).ln_1p()
+            }
+        })
         .sum::<f64>()
         / nf;
     let sigma_hat = -k_hat / b_hat;

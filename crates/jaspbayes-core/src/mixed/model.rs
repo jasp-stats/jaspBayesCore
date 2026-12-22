@@ -726,7 +726,7 @@ fn run_single_chain(
         .wrapping_add(chain_id.wrapping_mul(1442695040888963407) ^ 0x9e3779b97f4a7c15);
     let mut rng = StdRng::seed_from_u64(seed);
 
-    let init = build_safe_init(&model, &mut rng)?;
+    let init = build_safe_init(&model, gauss_qr.as_ref().map(Arc::clone), &mut rng)?;
     let logp_func = MixedLogDensity::new_with_qr(Arc::clone(&model), gauss_qr);
     let math = CpuMath::new(logp_func);
 
@@ -826,6 +826,7 @@ fn run_single_chain(
 /// Build a domain-valid initial unconstrained point near the empirical mean with small random jitter.
 fn build_safe_init<R: nuts_rs::rand::RngExt>(
     model: &Arc<CompiledMixedModel>,
+    gauss_qr: Option<Arc<GaussianQrSufficient>>,
     rng: &mut R,
 ) -> Result<Vec<f64>> {
     use crate::mixed::families::{Family, Link};
@@ -861,7 +862,7 @@ fn build_safe_init<R: nuts_rs::rand::RngExt>(
 
     if let Some(idx) = model.layout.log_aux_idx {
         base[idx] = if model.family == Family::Gaussian {
-            model.y_sd.ln().clamp(-5.0, 5.0)
+            model.y_sd.ln().clamp(-20.0, 20.0)
         } else {
             0.0
         };
@@ -872,15 +873,41 @@ fn build_safe_init<R: nuts_rs::rand::RngExt>(
         base[h_start] = -0.7;
     }
 
-    let mut evaluator = MixedLogDensity::new(Arc::clone(model));
+    // Scale fixed-effect beta jitter inversely when max |x_ij| > 10 so huge covariate scales never blow up eta
+    let p = model.layout.n_beta;
+    let mut beta_jitter_scale = vec![1.0_f64; p];
+    if p > 0 {
+        let mut max_abs = vec![0.0_f64; p];
+        for i in 0..model.n_obs {
+            let row = &model.x_centered[(i * p)..((i + 1) * p)];
+            for j in 0..p {
+                let a = row[j].abs();
+                if a > max_abs[j] {
+                    max_abs[j] = a;
+                }
+            }
+        }
+        for j in 0..p {
+            if max_abs[j] > 10.0 {
+                beta_jitter_scale[j] = 10.0 / max_abs[j];
+            }
+        }
+    }
+
+    let mut evaluator = MixedLogDensity::new_with_qr(Arc::clone(model), gauss_qr);
     let mut grad = vec![0.0; d];
 
     for scale in [0.15, 0.05, 0.01, 0.0] {
         let mut cand = base.clone();
         if scale > 0.0 {
-            for v in &mut cand {
+            for (idx, v) in cand.iter_mut().enumerate() {
                 let u: f64 = rng.random::<f64>() * 2.0 - 1.0;
-                *v += scale * u;
+                let j_sc = if idx >= model.layout.beta_start && idx < model.layout.beta_start + p {
+                    beta_jitter_scale[idx - model.layout.beta_start]
+                } else {
+                    1.0
+                };
+                *v += scale * j_sc * u;
             }
         }
         if evaluator.logp_and_grad(&cand, &mut grad).is_ok() {

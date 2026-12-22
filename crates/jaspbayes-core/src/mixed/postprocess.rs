@@ -197,6 +197,14 @@ pub fn build_mixed_fit_with_progress(
     ci_level: f64,
     on_progress: Option<ProgressCallback>,
 ) -> Result<MixedFit> {
+    if raw_chains.is_empty() || raw_chains[0].unconstrained_draws.is_empty() {
+        return Err(BfError::InvalidInput(
+            "raw_chains must contain at least one chain with >= 1 draw".into(),
+        ));
+    }
+    if !(0.0 < ci_level && ci_level < 1.0) {
+        return Err(BfError::InvalidInput("ci_level must be in (0, 1)".into()));
+    }
     let n_chains = raw_chains.len();
     let n_draws = raw_chains[0].unconstrained_draws.len();
     let total_draws = n_chains * n_draws;
@@ -272,13 +280,19 @@ pub fn build_mixed_fit_with_progress(
     let mut min_ess_bulk = f64::INFINITY;
     let mut min_ess_tail = f64::INFINITY;
     let mut absorb_diag = |s: &ParamDiagnosticSummary| {
-        if s.rhat.is_finite() && s.rhat > max_rhat {
+        if s.rhat.is_nan() {
+            max_rhat = f64::NAN;
+        } else if !max_rhat.is_nan() && s.rhat > max_rhat {
             max_rhat = s.rhat;
         }
-        if s.ess_bulk.is_finite() && s.ess_bulk < min_ess_bulk {
+        if s.ess_bulk.is_nan() {
+            min_ess_bulk = f64::NAN;
+        } else if !min_ess_bulk.is_nan() && s.ess_bulk < min_ess_bulk {
             min_ess_bulk = s.ess_bulk;
         }
-        if s.ess_tail.is_finite() && s.ess_tail < min_ess_tail {
+        if s.ess_tail.is_nan() {
+            min_ess_tail = f64::NAN;
+        } else if !min_ess_tail.is_nan() && s.ess_tail < min_ess_tail {
             min_ess_tail = s.ess_tail;
         }
     };
@@ -309,10 +323,10 @@ pub fn build_mixed_fit_with_progress(
             absorb_diag(&s);
         }
     }
-    if !min_ess_bulk.is_finite() {
+    if min_ess_bulk.is_infinite() && min_ess_bulk.is_sign_positive() {
         min_ess_bulk = total_draws as f64;
     }
-    if !min_ess_tail.is_finite() {
+    if min_ess_tail.is_infinite() && min_ess_tail.is_sign_positive() {
         min_ess_tail = total_draws as f64;
     }
 

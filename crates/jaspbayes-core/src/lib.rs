@@ -27,6 +27,7 @@
 //!   non-centered random effects, parallel `nuts-rs` HMC sampling, `stanova` back-transformed tables,
 //!   `VarCorr`, `ranef`, `WAIC` + `PSIS-LOO`, and `emmeans` / `emtrends` / custom contrasts.
 
+pub mod bma;
 pub mod correlation;
 pub mod design;
 pub mod error;
@@ -35,19 +36,26 @@ pub mod lm;
 pub mod math;
 #[cfg(feature = "mixed")]
 pub mod mixed;
+pub mod posterior;
 pub mod regression;
 pub mod ttest;
 
+pub use bma::{
+    compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs, select_bma_model_indices,
+    weighted_empirical_kde, weighted_empirical_quantiles, InclusionBfResult,
+    ModelPosteriorsResult, SelectedBmaModels,
+};
 pub use correlation::{
-    kendall_bf, kendall_bf_from_stat, kendall_tau_b, pearson_bf, pearson_bf_from_stat, pearson_r,
-    pearson_robustness_curve, pearson_sequential, spearman_bf, spearman_rho, CorrelationResult,
+    kendall_bf, kendall_bf_from_stat, kendall_robustness_curve, kendall_sequential_at,
+    kendall_tau_b, pearson_bf, pearson_bf_from_stat, pearson_r, pearson_robustness_curve,
+    pearson_sequential, pearson_sequential_at, spearman_bf, spearman_rho, CorrelationResult,
     SpearmanResult,
 };
 pub use design::sufficient::{StreamingMaximalDesign, WideRmData};
 pub use design::{Column, DataTable, FactorKind, RScaleConfig, Term};
 pub use error::{BfError, Result};
 pub use frequencies::{
-    ab_test_bf, binomial_bf, contingency_table_bf, contingency_table_bf_ext,
+    ab_test_bf, binomial_bf, binomial_sequential, contingency_table_bf, contingency_table_bf_ext,
     informed_binomial_bf, informed_multinomial_bf, loglinear_bf, multinomial_bf, AbTestPrior,
     AbTestResult, BinomialResult, ContingencyResult, ContingencyResultExt, ContingencySampling,
     InformedFrequencyResult, LogLinearCoeffRow, LogLinearColMeta, LogLinearModelRow,
@@ -70,6 +78,7 @@ pub use mixed::{
     Family, FitStats, Link, McmcDiagnostics, MixedConfig, MixedFit, ParamDiagnosticSummary,
     ProgressCallback, RandomEffectSpec, RanefGroup, StanovaRow, StanovaTermTable, VarCorrGroup,
 };
+pub use posterior::{equal_tailed_interval, hpd_interval, summarize_draws, PosteriorDrawSummary};
 pub use regression::{
     bas_glm_logistic, bas_lm, BasCoeffSummary, BasLinearConfig, BasLinearPrior, BasLinearResult,
     BasLogisticConfig, BasLogisticPrior, BasLogisticResult, BasModelPrior, BasModelRow,
@@ -80,7 +89,8 @@ pub use ttest::informed::{
 };
 pub use ttest::jzs::{
     independent_ttest_bf, one_sample_ttest_bf, paired_ttest_bf, robustness_curve,
-    sequential_one_sample, ttest_bf_from_stat, ttest_posterior_curve, ttest_posterior_summary,
+    sequential_independent, sequential_one_sample, sequential_one_sample_at, ttest_bf_from_stat,
+    ttest_posterior_curve, ttest_posterior_summary,
 };
 pub use ttest::wilcoxon::{mann_whitney_bf, wilcoxon_signed_rank_bf};
 pub use ttest::{

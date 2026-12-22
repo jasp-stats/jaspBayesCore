@@ -16,8 +16,8 @@ use crate::error::{BfError, Result};
 use crate::lm::integrand::SubModelEvaluator;
 use crate::lm::{IntegrationMethod, LmBfConfig, LmBfResult};
 use crate::math::qmc::{random_shifts, shifted_halton_point};
-use crate::math::quad::quad_log_inf;
-use crate::math::special::{logsumexp, norm_ppf};
+use crate::math::quad::{quad_log_inf, quad_log_semi_inf_lower, quad_log_semi_inf_upper};
+use crate::math::special::{log_add_exp, logsumexp, norm_ppf};
 
 /// Integrate `exp(log_target(u))` over `R^m` to compute `log BF10` against the intercept-only null model.
 pub fn integrate_submodel(eval: &SubModelEvaluator, cfg: &LmBfConfig) -> Result<LmBfResult> {
@@ -32,8 +32,99 @@ pub fn integrate_submodel(eval: &SubModelEvaluator, cfg: &LmBfConfig) -> Result<
 
     if m == 1 {
         let r = eval.suff.g_rscales[0];
-        let u0 = (r * r).ln();
-        let (log_bf10, rel_err) = quad_log_inf(|u| eval.log_target(&[u]), u0, 2.0, 1e-10, 200);
+        let u_prior = (r * r).ln();
+        let f = |u: f64| eval.log_target(&[u]);
+
+        // Broad coarse scan to capture BOTH prior-dominated modes (tiny rscale) and
+        // strongly shifted data-dominated modes (huge R^2 or N), including bimodal 1D JZS.
+        let mut grid: Vec<f64> = vec![
+            -40.0, -28.0, -20.0, -14.0, -10.0, -6.0, -3.0, -1.0, 0.0, 1.0, 3.0, 6.0, 10.0, 14.0,
+            20.0, 28.0, 40.0, 60.0, 90.0, 140.0,
+        ];
+        if u_prior.is_finite() {
+            grid.push(u_prior);
+            grid.push(u_prior - 2.0);
+            grid.push(u_prior + 2.0);
+        }
+        grid.sort_by(|a, b| a.total_cmp(b));
+        grid.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+        let vals: Vec<f64> = grid.iter().map(|&u| f(u)).collect();
+        let mut modes: Vec<(f64, f64)> = Vec::new();
+        for i in 0..grid.len() {
+            let vi = vals[i];
+            if !vi.is_finite() {
+                continue;
+            }
+            let left_ok = i == 0 || !vals[i - 1].is_finite() || vi >= vals[i - 1];
+            let right_ok =
+                i + 1 == grid.len() || !vals[i + 1].is_finite() || vi >= vals[i + 1];
+            if left_ok && right_ok {
+                // Golden-section refine local maximum inside [lo, hi]
+                let mut a = if i > 0 { grid[i - 1] } else { grid[i] - 5.0 };
+                let mut b = if i + 1 < grid.len() {
+                    grid[i + 1]
+                } else {
+                    grid[i] + 5.0
+                };
+                const INV_PHI: f64 = 0.6180339887498949;
+                let mut c = b - INV_PHI * (b - a);
+                let mut d = a + INV_PHI * (b - a);
+                let mut fc = f(c);
+                let mut fd = f(d);
+                for _ in 0..45 {
+                    if (b - a).abs() < 1e-10 * (1.0 + a.abs() + b.abs()) {
+                        break;
+                    }
+                    if fc >= fd {
+                        b = d;
+                        d = c;
+                        fd = fc;
+                        c = b - INV_PHI * (b - a);
+                        fc = f(c);
+                    } else {
+                        a = c;
+                        c = d;
+                        fc = fd;
+                        d = a + INV_PHI * (b - a);
+                        fd = f(d);
+                    }
+                }
+                let um = 0.5 * (a + b);
+                let fm = f(um);
+                if fm.is_finite()
+                    && !modes.iter().any(|&(prev_u, _)| (prev_u - um).abs() < 1e-2)
+                {
+                    modes.push((um, fm));
+                }
+            }
+        }
+        modes.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let (log_bf10, rel_err) = if modes.len() >= 2 && (modes[0].1 - modes[1].1).abs() < 35.0 {
+            // Bimodal target: split R at midpoint between top two modes so neither peak is missed!
+            let (u_lo, u_hi) = if modes[0].0 < modes[1].0 {
+                (modes[0].0, modes[1].0)
+            } else {
+                (modes[1].0, modes[0].0)
+            };
+            let split = 0.5 * (u_lo + u_hi);
+            let (l1, e1) = quad_log_semi_inf_lower(f, split, &[u_lo], 1e-10, 200);
+            let (l2, e2) = quad_log_semi_inf_upper(f, split, &[u_hi], 1e-10, 200);
+            let total = log_add_exp(l1, l2);
+            let err = if total.is_finite() {
+                let w1 = if l1.is_finite() { (l1 - total).exp() } else { 0.0 };
+                let w2 = if l2.is_finite() { (l2 - total).exp() } else { 0.0 };
+                w1 * e1.max(0.0) + w2 * e2.max(0.0)
+            } else {
+                f64::NAN
+            };
+            (total, err)
+        } else {
+            let center = modes.first().map(|&(u, _)| u).unwrap_or(u_prior);
+            quad_log_inf(f, center, 2.0, 1e-10, 200)
+        };
+
         if !log_bf10.is_finite() {
             return Err(BfError::Numerical(
                 "1D quadrature failed to produce a finite Bayes factor".into(),
@@ -176,18 +267,18 @@ fn chi2_ppf(p: f64, df: f64) -> f64 {
     g.inverse_cdf(p.clamp(1e-15, 1.0 - 1e-15)).max(1e-12)
 }
 
-/// Find the posterior mode of `log_target(u)` via damped Newton with Armijo backtracking,
-/// returning `(u_hat, f_hat, cholesky_L_of_cov, log_det_cov)`.
-pub(crate) fn find_mode_and_covariance(
-    eval: &SubModelEvaluator,
-) -> Result<(Vec<f64>, f64, DMatrix<f64>, f64)> {
+/// Run damped Newton with Armijo backtracking from starting point `u_init`.
+fn run_damped_newton(eval: &SubModelEvaluator, u_init: Vec<f64>) -> (Vec<f64>, f64) {
     let m = eval.dim();
-    let mut u: Vec<f64> = eval.suff.g_rscales.iter().map(|&r| (r * r).ln()).collect();
+    let mut u = u_init;
     let mut f_cur = eval.log_target(&u);
+    if !f_cur.is_finite() {
+        return (u, f64::NEG_INFINITY);
+    }
 
-    for _iter in 0..40 {
+    for _iter in 0..50 {
         let (grad, hess) = eval.grad_and_hessian(&u);
-        if grad.norm() < 1e-6 {
+        if !grad.iter().all(|v| v.is_finite()) || grad.norm() < 1e-6 {
             break;
         }
 
@@ -201,17 +292,20 @@ pub(crate) fn find_mode_and_covariance(
         let mut dir = &cov_approx * &grad;
         // Cap max step norm for stability
         let step_norm = dir.norm();
-        if step_norm > 4.0 {
-            dir *= 4.0 / step_norm;
+        if !step_norm.is_finite() || step_norm == 0.0 {
+            break;
+        }
+        if step_norm > 5.0 {
+            dir *= 5.0 / step_norm;
         }
 
         // Backtracking line search
         let mut alpha = 1.0;
         let mut accepted = false;
         let mut cand = vec![0.0; m];
-        while alpha > 1e-5 {
+        while alpha > 1e-6 {
             for i in 0..m {
-                cand[i] = (u[i] + alpha * dir[i]).clamp(-30.0, 30.0);
+                cand[i] = (u[i] + alpha * dir[i]).clamp(-150.0, 150.0);
             }
             let f_cand = eval.log_target(&cand);
             if f_cand.is_finite() && f_cand > f_cur {
@@ -225,6 +319,89 @@ pub(crate) fn find_mode_and_covariance(
         if !accepted {
             break;
         }
+    }
+
+    (u, f_cur)
+}
+
+/// Find the global posterior mode of `log_target(u)` via multi-start grid + coordinate line scans
+/// followed by damped Newton with Armijo backtracking, returning
+/// `(u_hat, f_hat, cholesky_L_of_cov, log_det_cov)`.
+pub(crate) fn find_mode_and_covariance(
+    eval: &SubModelEvaluator,
+) -> Result<(Vec<f64>, f64, DMatrix<f64>, f64)> {
+    let m = eval.dim();
+    let u_prior: Vec<f64> = eval
+        .suff
+        .g_rscales
+        .iter()
+        .map(|&r| (r * r).ln().clamp(-150.0, 150.0))
+        .collect();
+
+    // Multi-start seed pool to avoid trapping in a local prior mode when rscale is tiny or R^2 is high
+    let seeds: Vec<Vec<f64>> = vec![
+        u_prior.clone(),
+        vec![0.0; m],
+        vec![4.0; m],
+        vec![-4.0; m],
+        vec![10.0; m],
+    ];
+    let mut u_scan = u_prior.clone();
+    let mut f_scan = eval.log_target(&u_scan);
+    for s in seeds {
+        let fs = eval.log_target(&s);
+        if fs.is_finite() && (!f_scan.is_finite() || fs > f_scan) {
+            u_scan = s;
+            f_scan = fs;
+        }
+    }
+
+    // Two-pass coordinate-wise 1D scan over a wide grid to jump across bimodal valleys
+    const COORD_GRID: [f64; 10] = [-20.0, -10.0, -4.0, -1.0, 0.0, 1.0, 4.0, 10.0, 20.0, 35.0];
+    for _pass in 0..2 {
+        let mut improved = false;
+        for i in 0..m {
+            let orig = u_scan[i];
+            let mut best_ui = orig;
+            let mut best_f = f_scan;
+            for &g_val in &COORD_GRID {
+                u_scan[i] = g_val;
+                let fv = eval.log_target(&u_scan);
+                if fv.is_finite() && (!best_f.is_finite() || fv > best_f) {
+                    best_f = fv;
+                    best_ui = g_val;
+                }
+            }
+            u_scan[i] = best_ui;
+            if best_ui != orig {
+                f_scan = best_f;
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Run damped Newton from the coordinate-scanned best point (and also from u_prior if distinct)
+    let (mut u, mut f_cur) = run_damped_newton(eval, u_scan.clone());
+    let dist_sq: f64 = u_scan
+        .iter()
+        .zip(u_prior.iter())
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    if dist_sq > 0.25 {
+        let (u2, f2) = run_damped_newton(eval, u_prior);
+        if f2.is_finite() && (!f_cur.is_finite() || f2 > f_cur) {
+            u = u2;
+            f_cur = f2;
+        }
+    }
+
+    if !f_cur.is_finite() {
+        return Err(BfError::Numerical(
+            "Mode finder failed to locate a finite posterior mode".into(),
+        ));
     }
 
     // Final curvature at mode (upper clamp 1e12 handles up to N = 10^12 without flattening Laplace)

@@ -13,7 +13,7 @@ pub mod loglinear;
 pub mod multinomial;
 
 pub use abtest::{ab_test_bf, AbTestPrior, AbTestResult};
-pub use binomial::{binomial_bf, BinomialResult};
+pub use binomial::{binomial_bf, binomial_sequential, BinomialResult};
 pub use contingency::{
     contingency_table_bf, contingency_table_bf_ext, ContingencyResult, ContingencyResultExt,
     ContingencySampling, OddsRatioSummary,

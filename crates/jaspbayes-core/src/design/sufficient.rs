@@ -381,11 +381,26 @@ pub struct MaximalDesign {
 impl MaximalDesign {
     pub fn build(data: &DataTable, terms: &[Term], rscales: &RScaleConfig) -> Result<Self> {
         let n = data.n_rows();
+        if n < 2 {
+            return Err(BfError::InsufficientData(
+                "Response vector needs >= 2 rows".into(),
+            ));
+        }
+        if data.y.iter().any(|v| !v.is_finite()) {
+            return Err(BfError::InvalidInput(
+                "Response vector y contains NaN or Inf".into(),
+            ));
+        }
         let y_raw = DVector::from_column_slice(&data.y);
         let y_sum = y_raw.sum();
         let y_mean = y_sum / (n as f64);
         let y_centered = DVector::from_iterator(n, data.y.iter().map(|&v| v - y_mean));
         let y_ss_centered = y_centered.norm_squared();
+        if !y_ss_centered.is_finite() || y_ss_centered <= 0.0 {
+            return Err(BfError::Design(
+                "Dependent variable has zero variance".into(),
+            ));
+        }
 
         let mut blocks = Vec::with_capacity(terms.len());
         let mut block_ranges = Vec::with_capacity(terms.len());
@@ -503,12 +518,7 @@ impl MaximalDesign {
                     p_c[(i, j)] = self.xtx_centered[(ci, cj)] * inv_n;
                 }
             }
-            if let Some(chol_pc) = p_c.cholesky() {
-                let r_c = chol_pc.l().transpose();
-                let r_inv = r_c
-                    .solve_upper_triangular(&DMatrix::identity(p_cont, p_cont))
-                    .unwrap_or_else(|| DMatrix::identity(p_cont, p_cont));
-
+            if let Some(r_inv) = compute_cont_whitening(&p_c) {
                 let r_inv_t = r_inv.transpose();
 
                 let s_cc = xtx_centered
@@ -990,12 +1000,18 @@ impl StreamingMaximalDesign {
         }
 
         // 2. Two-pass chunked statistics for `y` and continuous covariates (eliminates cancellation!)
+        if data.y.iter().any(|v| !v.is_finite()) {
+            return Err(BfError::InvalidInput(
+                "Response vector y contains NaN or Inf".into(),
+            ));
+        }
         let (y_sum, y_mean, y_ss_centered) = two_pass_mean_ss(&data.y);
-        let inv_y_norm = if y_ss_centered > 0.0 {
-            1.0 / y_ss_centered.sqrt()
-        } else {
-            0.0
-        };
+        if !y_ss_centered.is_finite() || y_ss_centered <= 0.0 {
+            return Err(BfError::Design(
+                "Dependent variable has zero variance".into(),
+            ));
+        }
+        let inv_y_norm = 1.0 / y_ss_centered.sqrt();
 
         let mut cov_means = Vec::with_capacity(cov_var_names.len());
         let mut cov_slices: Vec<&[f64]> = Vec::with_capacity(cov_var_names.len());
@@ -1659,15 +1675,7 @@ impl StreamingMaximalDesign {
                     p_c[(i, j)] = xtx_c_ij * inv_n;
                 }
             }
-            if let Some(chol_pc) = p_c.cholesky() {
-                let r_c = chol_pc.l().transpose();
-                Some(
-                    r_c.solve_upper_triangular(&DMatrix::identity(p_cont, p_cont))
-                        .unwrap_or_else(|| DMatrix::identity(p_cont, p_cont)),
-                )
-            } else {
-                None
-            }
+            compute_cont_whitening(&p_c)
         } else {
             None
         };
@@ -1870,6 +1878,13 @@ fn compile_terms(
             }
         }
 
+        if has_cont && has_rand {
+            return Err(BfError::Design(format!(
+                "Random-continuous interaction '{}' is not supported in streaming designs",
+                term.label()
+            )));
+        }
+
         let kind = if has_cont {
             TermKind::Continuous
         } else if has_rand {
@@ -1939,6 +1954,59 @@ fn compile_terms(
     }
 
     Ok((metas, compiled_f, compiled_r, p_f_cursor, k_cursor))
+}
+
+/// Compute Zellner whitening factor `T_c` for the merged continuous covariance `P_c = X_{c,c}^T X_{c,c} / N`.
+///
+/// Uses fast Cholesky `R_c^{-1}` when `P_c` is SPD, and falls back to the exact symmetric
+/// Moore-Penrose inverse square root `V diag(lam^{-1/2}) V^T` when `P_c` is rank-deficient
+/// (collinear covariates or empty interaction cells), so null directions drop out cleanly
+/// instead of silently skipping Zellner whitening.
+fn compute_cont_whitening(p_c: &DMatrix<f64>) -> Option<DMatrix<f64>> {
+    let p_cont = p_c.nrows();
+    if p_cont == 0 {
+        return None;
+    }
+    if let Some(chol_pc) = p_c.clone().cholesky() {
+        let r_c = chol_pc.l().transpose();
+        if let Some(r_inv) = r_c.solve_upper_triangular(&DMatrix::identity(p_cont, p_cont)) {
+            if r_inv.iter().all(|v| v.is_finite()) {
+                return Some(r_inv);
+            }
+        }
+    }
+    // Rank-deficient fallback: symmetric eigendecomposition pseudoinverse square root
+    let mut sym = p_c.clone();
+    for i in 0..p_cont {
+        for j in (i + 1)..p_cont {
+            let avg = 0.5 * (sym[(i, j)] + sym[(j, i)]);
+            sym[(i, j)] = avg;
+            sym[(j, i)] = avg;
+        }
+    }
+    let eig = sym.symmetric_eigen();
+    let max_ev = eig
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    if !max_ev.is_finite() || max_ev <= 0.0 {
+        return None;
+    }
+    let tol = 1e-12 * max_ev;
+    let inv_sqrt: DVector<f64> = eig.eigenvalues.map(|ev| {
+        if ev > tol {
+            1.0 / ev.sqrt()
+        } else {
+            0.0
+        }
+    });
+    let t_c = &eig.eigenvectors * DMatrix::from_diagonal(&inv_sqrt) * eig.eigenvectors.transpose();
+    if t_c.iter().all(|v| v.is_finite()) {
+        Some(t_c)
+    } else {
+        None
+    }
 }
 
 /// Chunked two-pass `(sum, mean, ss_centered)` for high floating-point accuracy up to 10M+ elements.

@@ -21,7 +21,7 @@ use crate::lm::{
     AnovaConfig, AnovaResult, EffectsRow, LmBfConfig, LmBfResult, ModelComparisonRow, ModelPrior,
     PostHocRow,
 };
-use crate::math::special::logsumexp;
+use crate::math::special::{log_complement_norm_prob, logsumexp};
 use crate::ttest::jzs::{independent_ttest_bf, paired_ttest_bf};
 use crate::ttest::{Alternative, EffectSizePrior};
 
@@ -44,6 +44,28 @@ pub fn lm_bf(
     integrate_submodel(&eval, cfg)
 }
 
+fn validate_model_prior(prior: ModelPrior) -> Result<()> {
+    match prior {
+        ModelPrior::Uniform => Ok(()),
+        ModelPrior::BetaBinomial { alpha, beta } => {
+            if !alpha.is_finite() || alpha <= 0.0 || !beta.is_finite() || beta <= 0.0 {
+                return Err(BfError::InvalidInput(
+                    "BetaBinomial alpha and beta must be finite and > 0".into(),
+                ));
+            }
+            Ok(())
+        }
+        ModelPrior::Bernoulli { p } => {
+            if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+                return Err(BfError::InvalidInput(
+                    "Bernoulli prior p must be in (0, 1)".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Run a complete Bayesian ANOVA / ANCOVA / RM-ANOVA across the full candidate model space.
 pub fn anova_bf(
     data: &DataTable,
@@ -52,6 +74,7 @@ pub fn anova_bf(
     rscales: &RScaleConfig,
     cfg: &AnovaConfig,
 ) -> Result<AnovaResult> {
+    validate_model_prior(cfg.model_prior)?;
     if terms.len() != nuisance_flags.len() {
         return Err(BfError::InvalidInput(
             "terms and nuisance_flags must have the same length".into(),
@@ -107,6 +130,7 @@ pub fn anova_bf_wide(
     rscales: &RScaleConfig,
     cfg: &AnovaConfig,
 ) -> Result<AnovaResult> {
+    validate_model_prior(cfg.model_prior)?;
     if terms.len() != nuisance_flags.len() {
         return Err(BfError::InvalidInput(
             "terms and nuisance_flags must have the same length".into(),
@@ -179,11 +203,7 @@ fn assemble_anova_result(
 ) -> Result<AnovaResult> {
     // Adjust BFs relative to the null model (index 0, which includes nuisance terms)
     let null_log_bf = raw_results[0].log_bf10;
-    let null_err = if raw_results[0].rel_error.is_finite() {
-        raw_results[0].rel_error
-    } else {
-        0.0
-    };
+    let null_err = raw_results[0].rel_error;
 
     let log_bf10s: Vec<f64> = raw_results
         .iter()
@@ -195,7 +215,7 @@ fn assemble_anova_result(
         .map(|(i, r)| {
             if i == 0 {
                 0.0
-            } else if r.rel_error.is_finite() {
+            } else if r.rel_error.is_finite() && null_err.is_finite() {
                 (r.rel_error * r.rel_error + null_err * null_err).sqrt()
             } else {
                 f64::NAN
@@ -216,41 +236,39 @@ fn assemble_anova_result(
     let log_post_probs: Vec<f64> = log_unnorm_post.iter().map(|&lp| lp - log_norm).collect();
     let post_probs: Vec<f64> = log_post_probs.iter().map(|&lp| lp.exp()).collect();
 
-    let mut models: Vec<ModelComparisonRow> = candidates
+    let mut indexed_models: Vec<(f64, ModelComparisonRow)> = candidates
         .iter()
         .enumerate()
         .map(|(i, cand)| {
             let p_m = prior_probs[i];
             let p_m_data = post_probs[i];
-            let bf_m = if candidates.len() <= 1 || p_m <= 0.0 || p_m >= 1.0 {
+            let bf_m = if candidates.len() <= 1 || !log_prior_probs[i].is_finite() {
                 f64::NAN
             } else {
-                let other_prior: Vec<f64> = log_prior_probs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, &v)| v)
-                    .collect();
-                let other_post: Vec<f64> = log_post_probs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, &v)| v)
-                    .collect();
-                let log_prior_odds = log_prior_probs[i] - logsumexp(&other_prior);
-                let log_post_odds = log_post_probs[i] - logsumexp(&other_post);
-                (log_post_odds - log_prior_odds).exp()
+                let log_other_prior = log_complement_norm_prob(&log_prior_probs, i, true);
+                let log_other_post =
+                    log_complement_norm_prob(&log_post_probs, i, log_norm.is_finite());
+                if !log_other_prior.is_finite() {
+                    f64::NAN
+                } else {
+                    let log_prior_odds = log_prior_probs[i] - log_other_prior;
+                    let log_post_odds = log_post_probs[i] - log_other_post;
+                    (log_post_odds - log_prior_odds).exp()
+                }
             };
-            ModelComparisonRow {
-                label: cand.label.clone(),
-                term_indices: cand.term_indices.clone(),
-                prior_prob: p_m,
-                post_prob: p_m_data,
-                bf_m,
-                log_bf10: log_bf10s[i],
-                bf10: log_bf10s[i].exp(),
-                rel_error: rel_errors[i],
-            }
+            (
+                log_post_probs[i],
+                ModelComparisonRow {
+                    label: cand.label.clone(),
+                    term_indices: cand.term_indices.clone(),
+                    prior_prob: p_m,
+                    post_prob: p_m_data,
+                    bf_m,
+                    log_bf10: log_bf10s[i],
+                    bf10: log_bf10s[i].exp(),
+                    rel_error: rel_errors[i],
+                },
+            )
         })
         .collect();
 
@@ -270,8 +288,12 @@ fn assemble_anova_result(
         &log_post_probs,
     );
 
-    // Sort comparison table by descending posterior probability (best model first)
-    models.sort_by(|a, b| b.post_prob.total_cmp(&a.post_prob));
+    // Sort comparison table by descending log posterior probability (never loses ordering when post_prob underflows!)
+    indexed_models.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.log_bf10.total_cmp(&a.1.log_bf10))
+    });
+    let models = indexed_models.into_iter().map(|(_, m)| m).collect();
 
     Ok(AnovaResult {
         models,
@@ -293,28 +315,16 @@ fn compute_log_prior_model_probs(
     match prior {
         ModelPrior::Uniform => vec![-(n_models as f64).ln(); n_models],
         ModelPrior::BetaBinomial { alpha, beta } => {
-            // Count how many models have each non-nuisance model size `k`
-            let mut counts = vec![0usize; n_non_nuis + 1];
-            let ks: Vec<usize> = candidates
+            // Exact JASP / BAS Beta-Binomial model prior: P(M) ∝ B(k + alpha, n - k + beta),
+            // normalized directly over the valid candidate model space.
+            let nf = n_non_nuis as f64;
+            let log_w: Vec<f64> = candidates
                 .iter()
-                .map(|c| c.term_indices.len().saturating_sub(n_nuis))
+                .map(|c| {
+                    let kf = c.term_indices.len().saturating_sub(n_nuis) as f64;
+                    ln_gamma(kf + alpha) + ln_gamma(nf - kf + beta)
+                })
                 .collect();
-            for &k in &ks {
-                counts[k] += 1;
-            }
-            let log_b_ab = ln_gamma(alpha) + ln_gamma(beta) - ln_gamma(alpha + beta);
-            let mut log_w = Vec::with_capacity(n_models);
-            for &k in &ks {
-                let kf = k as f64;
-                let nf = n_non_nuis as f64;
-                // Beta-binomial mass for size k, divided equally among all valid models of size k
-                let log_bb = ln_gamma(nf + 1.0) - ln_gamma(kf + 1.0) - ln_gamma(nf - kf + 1.0)
-                    + ln_gamma(kf + alpha)
-                    + ln_gamma(nf - kf + beta)
-                    - ln_gamma(nf + alpha + beta)
-                    - log_b_ab;
-                log_w.push(log_bb - (counts[k] as f64).ln());
-            }
             let lse = logsumexp(&log_w);
             log_w.into_iter().map(|lw| lw - lse).collect()
         }
@@ -419,13 +429,13 @@ fn compute_effects_matched_models(
         if nuisance_flags[ti] {
             continue;
         }
-        // Higher-order interactions that contain `term` as a strict subset
+        // Higher-order non-nuisance interactions that contain `term` as a strict subset
         let higher_orders: Vec<usize> = (0..terms.len())
-            .filter(|&j| terms[j].has_marginal(term))
+            .filter(|&j| !nuisance_flags[j] && terms[j].has_marginal(term))
             .collect();
-        // Lower-order marginals required for `term`
+        // Lower-order non-nuisance marginals required for `term`
         let lower_orders: Vec<usize> = (0..terms.len())
-            .filter(|&j| term.has_marginal(&terms[j]))
+            .filter(|&j| !nuisance_flags[j] && term.has_marginal(&terms[j]))
             .collect();
 
         let mut lp_incl = Vec::new();

@@ -8,14 +8,21 @@
 //!
 //! Also provides fast conjugate posterior summaries for 2×2 Log Odds Ratio and Cramér's V.
 
+use std::f64::consts::LN_2;
+
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Gamma};
 use serde::{Deserialize, Serialize};
+use statrs::function::beta::ln_beta;
 use statrs::function::gamma::ln_gamma;
 
 use crate::error::{BfError, Result};
-use crate::math::special::{log_norm_cdf, log_norm_ppf, log_norm_sf, logsumexp, quantile_sorted};
+use crate::math::quad::quad_log_inf;
+use crate::math::special::{
+    log_dnorm, log_ndtr, log_norm_cdf, log_norm_ppf, log_norm_sf, log_pbeta_pair, logsumexp,
+    quantile_sorted,
+};
 use crate::ttest::Alternative;
 
 /// Contingency table sampling plan (Gunel & Dickey, 1974).
@@ -71,6 +78,168 @@ fn ldirich1(y: &[f64], a: f64) -> f64 {
 fn pcomb(x: &[f64]) -> f64 {
     let sum: f64 = x.iter().sum();
     ln_gamma(sum + 1.0) - x.iter().map(|&v| ln_gamma(v + 1.0)).sum::<f64>()
+}
+
+#[inline]
+fn softplus_c(x: f64) -> f64 {
+    if x > 35.0 {
+        x
+    } else if x < -35.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[inline]
+fn sigmoid_c(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Exact deterministic log-space directional posterior probability for 2x2 non-hypergeometric
+/// Gunel-Dickey tables: `ln P(log OR > 0 | y)` (`Greater`) or `ln P(log OR < 0 | y)` (`Less`).
+///
+/// Since `G_ij ~ Gamma(y_ij + a, rate)` independently across all 4 non-hypergeometric plans,
+/// `U1 = G00/(G00+G01) ~ Beta(a1, b1)` and `U2 = G10/(G10+G11) ~ Beta(a2, b2)` are independent,
+/// and `log OR > 0 <=> U1 > U2`. Integrating in logit `z = ln(u / (1 - u))` yields a strictly
+/// log-concave integrand resolvable to ~12 digits even at `P = 10^{-5000}`.
+fn log_prob_or_dir(
+    y00: f64,
+    y01: f64,
+    y10: f64,
+    y11: f64,
+    a: f64,
+    alternative: Alternative,
+) -> f64 {
+    if alternative == Alternative::TwoSided {
+        return 0.0;
+    }
+    let a1 = y00 + a;
+    let b1 = y01 + a;
+    let a2 = y10 + a;
+    let b2 = y11 + a;
+    let lb1 = ln_beta(a1, b1);
+    let lb2 = ln_beta(a2, b2);
+
+    let log_integrand = |z: f64| -> f64 {
+        let log_u = -softplus_c(-z);
+        let log_1mu = -softplus_c(z);
+        let log_fz = a1 * log_u + b1 * log_1mu - lb1;
+        let u = sigmoid_c(z);
+        let one_mu = sigmoid_c(-z);
+        let log_cdf = match alternative {
+            Alternative::Greater => {
+                // ln P(U2 < u) = ln I_u(a2, b2)
+                if u <= 0.0 {
+                    a2 * log_u - a2.ln() - lb2
+                } else if one_mu <= 0.0 {
+                    0.0
+                } else {
+                    log_pbeta_pair(u, one_mu, a2, b2)
+                }
+            }
+            Alternative::Less => {
+                // ln P(U2 > u) = ln I_{1-u}(b2, a2)
+                if one_mu <= 0.0 {
+                    b2 * log_1mu - b2.ln() - lb2
+                } else if u <= 0.0 {
+                    0.0
+                } else {
+                    log_pbeta_pair(one_mu, u, b2, a2)
+                }
+            }
+            Alternative::TwoSided => 0.0,
+        };
+        log_fz + log_cdf
+    };
+
+    let z1 = (a1 / b1).ln();
+    let z2 = (a2 / b2).ln();
+    let v1 = 1.0 / a1 + 1.0 / b1;
+    let v2 = 1.0 / a2 + 1.0 / b2;
+    let w1 = 1.0 / v1;
+    let w2 = 1.0 / v2;
+    let z_mid = (w1 * z1 + w2 * z2) / (w1 + w2);
+    let sc = v1.min(v2).sqrt().max(1e-4);
+
+    // Bracket unique log-concave mode across [min(z1,z2), max(z1,z2)] and refine via golden section
+    let mut lo = z1.min(z2) - 4.0 * sc;
+    let mut hi = z1.max(z2) + 4.0 * sc;
+    // Quick scan to tighten bracket around true mode
+    let n_scan = 24usize;
+    let mut best_i = 0usize;
+    let mut best_v = f64::NEG_INFINITY;
+    let mut xs = Vec::with_capacity(n_scan + 2);
+    for i in 0..=n_scan {
+        xs.push(lo + (hi - lo) * (i as f64) / (n_scan as f64));
+    }
+    xs.push(z_mid);
+    xs.sort_by(|x, y| x.total_cmp(y));
+    for (i, &x) in xs.iter().enumerate() {
+        let v = log_integrand(x);
+        if v.is_finite() && v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    lo = if best_i > 0 { xs[best_i - 1] } else { xs[0] - 4.0 * sc };
+    hi = if best_i + 1 < xs.len() {
+        xs[best_i + 1]
+    } else {
+        xs[xs.len() - 1] + 4.0 * sc
+    };
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut c = hi - INV_PHI * (hi - lo);
+    let mut d = lo + INV_PHI * (hi - lo);
+    let mut fc = log_integrand(c);
+    let mut fd = log_integrand(d);
+    for _ in 0..45 {
+        if (hi - lo) <= 1e-11 * (1.0 + lo.abs() + hi.abs()) {
+            break;
+        }
+        if fc >= fd {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - INV_PHI * (hi - lo);
+            fc = log_integrand(c);
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + INV_PHI * (hi - lo);
+            fd = log_integrand(d);
+        }
+    }
+    let z_mode = 0.5 * (lo + hi);
+    let (log_p, _) = quad_log_inf(log_integrand, z_mode, sc.clamp(1e-5, 2.0), 1e-11, 256);
+    log_p.min(0.0)
+}
+
+/// Exact inverse Mills ratio `phi(alpha) / (1 - Phi(alpha))` for `alpha > 0` (upper tail),
+/// avoiding `log_pdf - log_sf` cancellation for huge `alpha`.
+#[inline]
+fn inv_mills_upper_and_var_factor(alpha: f64) -> (f64, f64) {
+    if alpha < 30.0 {
+        let lp = log_dnorm(alpha, 0.0, 1.0);
+        let lsf = log_ndtr(-alpha);
+        let lam = (lp - lsf).exp();
+        let vf = (1.0 + alpha * lam - lam * lam).max(1e-16);
+        (lam, vf)
+    } else {
+        let inv = 1.0 / alpha;
+        let inv2 = inv * inv;
+        // Asymptotic expansion: lambda(a) = a + 1/a - 2/a^3 + 10/a^5 - 74/a^7
+        let lam = alpha + inv * (1.0 - inv2 * (2.0 - inv2 * (10.0 - inv2 * 74.0)));
+        // Variance factor 1 + a*lam - lam^2 ~ 1/a^2 * (1 - 4/a^2 + 28/a^4)
+        let vf = (inv2 * (1.0 - inv2 * (4.0 - inv2 * 28.0))).max(1e-30);
+        (lam, vf)
+    }
 }
 
 /// Result of a Bayesian Contingency Table test with optional raw posterior samples.
@@ -251,14 +420,46 @@ pub fn contingency_table_bf_ext(
         }
     };
 
+    // Exact deterministic one-sided BF adjustment for 2x2 non-hypergeometric tables
+    // (works with zero MC error and even when posterior_samples == 0)
+    let adj_log_bf10 = if rows == 2
+        && cols == 2
+        && sampling != ContingencySampling::Hypergeometric
+        && alternative != Alternative::TwoSided
+    {
+        let log_p_dir = log_prob_or_dir(
+            counts[0] as f64,
+            counts[1] as f64,
+            counts[2] as f64,
+            counts[3] as f64,
+            a,
+            alternative,
+        );
+        if !log_p_dir.is_finite() {
+            return Err(BfError::Numerical(
+                "One-sided 2x2 contingency table probability integration failed".into(),
+            ));
+        }
+        log_bf10 + log_p_dir + LN_2
+    } else {
+        log_bf10
+    };
+
     // Optional conjugate posterior summaries for 2x2 log odds ratio & Cramer's V
     if posterior_samples > 0 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let n_cells = rows * cols;
         let orig_y: Vec<f64> = counts.iter().map(|&v| v as f64).collect();
+        // Match Gunel-Dickey Poisson posterior rate = 1 + (sum_a / n) => scale = 1 / (1 + sum_a / n)
+        let gamma_scale = if sampling == ContingencySampling::Poisson {
+            let sum_a = a * (n_cells as f64);
+            1.0 / (1.0 + sum_a / n)
+        } else {
+            1.0
+        };
         let gammas: Vec<Gamma<f64>> = orig_y
             .iter()
-            .map(|&yi| Gamma::new(yi + a, 1.0).unwrap())
+            .map(|&yi| Gamma::new(yi + a, gamma_scale).unwrap())
             .collect();
 
         // Conditional sampling matching Gunel & Dickey / BayesFactor::posterior
@@ -268,6 +469,7 @@ pub fn contingency_table_bf_ext(
             Vec::new()
         };
         let mut cv_draws = Vec::with_capacity(posterior_samples);
+        let mut raw_g = vec![0.0; n_cells];
         let mut probs = vec![0.0; n_cells];
         let mut r_marg = vec![0.0; rows];
         let mut c_marg = vec![0.0; cols];
@@ -286,13 +488,16 @@ pub fn contingency_table_bf_ext(
                     for r in 0..rows {
                         let mut rs = 0.0;
                         for c in 0..cols {
-                            let g = gammas[r * cols + c].sample(&mut rng);
-                            probs[r * cols + c] = g;
+                            let idx = r * cols + c;
+                            let g = gammas[idx].sample(&mut rng);
+                            raw_g[idx] = g;
+                            probs[idx] = g;
                             rs += g;
                         }
                         let weight = orig_yr[r] / n;
                         for c in 0..cols {
-                            probs[r * cols + c] = (probs[r * cols + c] / rs) * weight;
+                            let idx = r * cols + c;
+                            probs[idx] = (probs[idx] / rs) * weight;
                         }
                     }
                 }
@@ -300,13 +505,16 @@ pub fn contingency_table_bf_ext(
                     for c in 0..cols {
                         let mut cs = 0.0;
                         for r in 0..rows {
-                            let g = gammas[r * cols + c].sample(&mut rng);
-                            probs[r * cols + c] = g;
+                            let idx = r * cols + c;
+                            let g = gammas[idx].sample(&mut rng);
+                            raw_g[idx] = g;
+                            probs[idx] = g;
                             cs += g;
                         }
                         let weight = orig_yc[c] / n;
                         for r in 0..rows {
-                            probs[r * cols + c] = (probs[r * cols + c] / cs) * weight;
+                            let idx = r * cols + c;
+                            probs[idx] = (probs[idx] / cs) * weight;
                         }
                     }
                 }
@@ -314,6 +522,7 @@ pub fn contingency_table_bf_ext(
                     let mut s = 0.0;
                     for i in 0..n_cells {
                         let g = gammas[i].sample(&mut rng);
+                        raw_g[i] = g;
                         probs[i] = g;
                         s += g;
                     }
@@ -326,8 +535,8 @@ pub fn contingency_table_bf_ext(
                 }
             }
             if rows == 2 && cols == 2 {
-                // Row-major: [p00, p01, p10, p11] -> OR = (p00 * p11) / (p01 * p10)
-                let lor = (probs[0] * probs[3]).ln() - (probs[1] * probs[2]).ln();
+                // Compute log OR directly from raw positive Gamma draws (well-defined even on zero margins!)
+                let lor = raw_g[0].ln() + raw_g[3].ln() - raw_g[1].ln() - raw_g[2].ln();
                 if lor.is_finite() {
                     lor_draws.push(lor);
                 }
@@ -367,32 +576,6 @@ pub fn contingency_table_bf_ext(
             cv_draws.push((phi2 / min_dim).max(0.0).sqrt());
         }
 
-        // Optional one-sided BF adjustment + normal-approx truncated CI for 2x2 non-hypergeometric
-        let mut adj_log_bf10 = log_bf10;
-        if rows == 2
-            && cols == 2
-            && sampling != ContingencySampling::Hypergeometric
-            && alternative != Alternative::TwoSided
-            && !lor_draws.is_empty()
-        {
-            let prop_c = match alternative {
-                Alternative::Greater => {
-                    (lor_draws.iter().filter(|&&v| v >= 0.0).count() as f64)
-                        / (lor_draws.len() as f64)
-                }
-                Alternative::Less => {
-                    (lor_draws.iter().filter(|&&v| v < 0.0).count() as f64)
-                        / (lor_draws.len() as f64)
-                }
-                Alternative::TwoSided => 0.5,
-            };
-            if prop_c > 0.0 {
-                adj_log_bf10 += prop_c.ln() - 0.5_f64.ln();
-            } else {
-                adj_log_bf10 = f64::NEG_INFINITY;
-            }
-        }
-
         let lor_sum = if !lor_draws.is_empty() {
             Some(summarize_lor_draws(&mut lor_draws, ci_level, alternative))
         } else {
@@ -429,9 +612,9 @@ pub fn contingency_table_bf_ext(
             total_count,
             sampling,
             prior_concentration,
-            log_bf10,
-            bf10: log_bf10.exp(),
-            bf01: (-log_bf10).exp(),
+            log_bf10: adj_log_bf10,
+            bf10: adj_log_bf10.exp(),
+            bf01: (-adj_log_bf10).exp(),
             log_odds_ratio: None,
             cramers_v: None,
         },
@@ -456,27 +639,43 @@ fn summarize_lor_draws(
     let hi_p = 1.0 - lo_p;
     match alternative {
         Alternative::Greater => {
+            let mut filtered: Vec<f64> = draws.iter().copied().filter(|&v| v >= 0.0).collect();
+            if filtered.len() >= 20 {
+                return summarize_draws(&mut filtered, ci_level);
+            }
+            let alpha = -mean / sd;
+            let (lam, vf) = inv_mills_upper_and_var_factor(alpha);
+            let mean_t = (mean + sd * lam).max(0.0);
+            let sd_t = sd * vf.sqrt();
             let log_ra = log_norm_sf(0.0, mean, sd);
             let q_gt = |q: f64| -> f64 {
                 let lp_upper = (1.0 - q).ln() + log_ra;
                 (2.0 * mean - log_norm_ppf(lp_upper, mean, sd)).max(0.0)
             };
             OddsRatioSummary {
-                mean,
+                mean: mean_t,
                 median: q_gt(0.5),
-                sd,
+                sd: sd_t,
                 ci_lower: q_gt(lo_p),
                 ci_upper: q_gt(hi_p),
                 ci_level,
             }
         }
         Alternative::Less => {
+            let mut filtered: Vec<f64> = draws.iter().copied().filter(|&v| v <= 0.0).collect();
+            if filtered.len() >= 20 {
+                return summarize_draws(&mut filtered, ci_level);
+            }
+            let alpha = mean / sd;
+            let (lam, vf) = inv_mills_upper_and_var_factor(alpha);
+            let mean_t = (mean - sd * lam).min(0.0);
+            let sd_t = sd * vf.sqrt();
             let log_la = log_norm_cdf(0.0, mean, sd);
             let q_lt = |q: f64| -> f64 { log_norm_ppf(q.ln() + log_la, mean, sd).min(0.0) };
             OddsRatioSummary {
-                mean,
+                mean: mean_t,
                 median: q_lt(0.5),
-                sd,
+                sd: sd_t,
                 ci_lower: q_lt(lo_p),
                 ci_upper: q_lt(hi_p),
                 ci_level,

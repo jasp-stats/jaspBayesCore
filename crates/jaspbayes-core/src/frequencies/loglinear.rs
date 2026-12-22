@@ -197,6 +197,18 @@ fn build_design_matrix(
     Ok((x_mat, meta, term_cols))
 }
 
+fn poisson_loglik(y: &DVector<f64>, eta: &DVector<f64>) -> Option<f64> {
+    let mut ll = 0.0;
+    for i in 0..y.len() {
+        let ei = eta[i];
+        if !ei.is_finite() || ei > 700.0 {
+            return None;
+        }
+        ll += y[i] * ei - ei.exp();
+    }
+    if ll.is_finite() { Some(ll) } else { None }
+}
+
 fn find_beta_mode(
     x: &DMatrix<f64>,
     y: &[f64],
@@ -223,10 +235,12 @@ fn find_beta_mode(
 
     let eval_neg_logpost = |beta_v: &DVector<f64>| -> f64 {
         let eta = x * beta_v;
-        let mut ll = 0.0;
+        let Some(ll_core) = poisson_loglik(&y_vec, &eta) else {
+            return f64::INFINITY;
+        };
+        let mut ll = ll_core;
         for i in 0..n {
-            let e = eta[i].clamp(-30.0, 30.0);
-            ll += y_vec[i] * eta[i] - e.exp() - ln_gamma(y_vec[i] + 1.0);
+            ll -= ln_gamma(y_vec[i] + 1.0);
         }
         if d <= 1 {
             return -ll;
@@ -235,15 +249,28 @@ fn find_beta_mode(
         let quad = b_sub.dot(&(ip_sub * &b_sub));
         let lp = match prior {
             LogLinearPrior::Uip => -0.5 * quad,
-            LogLinearPrior::Sbh => -0.5 * coeff * (b + quad).max(1e-12).ln(),
+            LogLinearPrior::Sbh => {
+                let arg = b + quad;
+                if arg <= 0.0 || !arg.is_finite() {
+                    return f64::INFINITY;
+                }
+                -0.5 * coeff * arg.ln()
+            }
         };
         -(ll + lp)
     };
 
     let mut cur_obj = eval_neg_logpost(&beta);
+    if !cur_obj.is_finite() {
+        beta = DVector::zeros(d);
+        cur_obj = eval_neg_logpost(&beta);
+    }
     for _ in 0..80 {
         let eta = x * &beta;
-        let mu = DVector::from_fn(n, |i, _| eta[i].clamp(-30.0, 30.0).exp());
+        if eta.iter().any(|&e| !e.is_finite() || e > 300.0) {
+            break;
+        }
+        let mu = DVector::from_fn(n, |i, _| eta[i].exp());
         let mut grad = -(x.transpose() * (&y_vec - &mu));
         let mut hess = DMatrix::zeros(d, d);
         for i in 0..n {
@@ -372,18 +399,17 @@ fn log_prior_beta(beta: &DVector<f64>, ip_active_sub: &DMatrix<f64>, sig: f64) -
     if d_sub == 0 {
         return 0.0;
     }
-    let b_sub = beta.rows(1, d_sub);
-    let prec = ip_active_sub / sig.max(1e-12);
-    let quad = b_sub.dot(&(&prec * &b_sub));
-    let mut reg = prec;
-    for i in 0..d_sub {
-        reg[(i, i)] += 1e-12;
+    if !sig.is_finite() || sig <= 0.0 {
+        return f64::NEG_INFINITY;
     }
-    let logdet = match reg.cholesky() {
-        Some(ch) => 2.0 * (0..d_sub).map(|i| ch.l()[(i, i)].ln()).sum::<f64>(),
-        None => 0.0,
+    let Some(ch) = ip_active_sub.clone().cholesky() else {
+        return f64::NEG_INFINITY;
     };
-    -(d_sub as f64) * LN_SQRT_2PI + 0.5 * logdet - 0.5 * quad
+    let b_sub = beta.rows(1, d_sub);
+    let quad = b_sub.dot(&(ip_active_sub * &b_sub)) / sig;
+    let logdet_ip = 2.0 * (0..d_sub).map(|i| ch.l()[(i, i)].ln()).sum::<f64>();
+    let logdet_prec = logdet_ip - (d_sub as f64) * sig.ln();
+    -(d_sub as f64) * LN_SQRT_2PI + 0.5 * logdet_prec - 0.5 * quad
 }
 
 fn active_cols_from_terms(active_terms: &[bool], term_cols: &[Vec<usize>]) -> Vec<usize> {
@@ -462,15 +488,16 @@ fn iwls_mh_step(
 
     let build_proposal = |b: &DVector<f64>| -> Option<(DVector<f64>, DMatrix<f64>, f64)> {
         let lp = curr_x * b;
+        // Exact unclamped target Poisson log-likelihood for valid MH detailed balance
+        let ll = poisson_loglik(y, &lp)?;
         let mut w = DVector::zeros(n);
         let mut z = DVector::zeros(n);
-        let mut ll = 0.0;
         for i in 0..n {
-            let eta = lp[i].clamp(-25.0, 25.0);
-            let mu = eta.exp();
-            w[i] = mu.max(1e-10);
-            z[i] = eta + (y[i] - mu) / w[i];
-            ll += y[i] * eta - mu;
+            // Symmetric clamping only inside Gaussian proposal approximation q(. | b)
+            let eta_c = lp[i].clamp(-25.0, 25.0);
+            let mu_c = eta_c.exp();
+            w[i] = mu_c.max(1e-10);
+            z[i] = eta_c + (y[i] - mu_c) / w[i];
         }
         let mut ic = iprior_var.clone();
         for i in 0..n {
@@ -567,22 +594,51 @@ pub fn loglinear_bf(
     if n_samples == 0 {
         return Err(BfError::InvalidInput("n_samples must be >= 1".into()));
     }
+    if n_burnin >= n_samples {
+        return Err(BfError::InvalidInput(
+            "n_burnin must be strictly less than n_samples".into(),
+        ));
+    }
+    if !prior_shape.is_finite() || !prior_scale.is_finite() || prior_scale < 0.0 {
+        return Err(BfError::InvalidInput(
+            "prior_shape must be finite and prior_scale must be finite and >= 0".into(),
+        ));
+    }
+    if !null_move_prob.is_finite() || !(0.0..=1.0).contains(&null_move_prob) {
+        return Err(BfError::InvalidInput(
+            "null_move_prob must be in [0, 1]".into(),
+        ));
+    }
     let total_iters = n_samples;
-    let burnin = n_burnin.min(total_iters.saturating_sub(1));
+    let burnin = n_burnin;
 
-    // Ensure canonical sorted factor indices per term
-    let norm_terms: Vec<Vec<usize>> = terms
-        .iter()
-        .map(|t| {
-            let mut v = t.clone();
-            v.sort_unstable();
-            v.dedup();
-            v
-        })
-        .collect();
+    // Ensure canonical sorted factor indices per term and deduplicate preserving order
+    let mut norm_terms: Vec<Vec<usize>> = Vec::with_capacity(terms.len());
+    let mut seen_terms: BTreeSet<Vec<usize>> = BTreeSet::new();
+    for t in terms {
+        let mut v = t.clone();
+        v.sort_unstable();
+        v.dedup();
+        if seen_terms.insert(v.clone()) {
+            norm_terms.push(v);
+        }
+    }
 
     let (big_x, col_meta, term_cols) =
         build_design_matrix(n, factor_levels, factor_indices, &norm_terms)?;
+    if prior == LogLinearPrior::Sbh && prior_scale == 0.0 {
+        let min_d_sub: usize = norm_terms
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.len() == 1)
+            .map(|(ti, _)| term_cols[ti].len())
+            .sum();
+        if min_d_sub > 0 && (min_d_sub as f64) + prior_shape <= 0.0 {
+            return Err(BfError::InvalidInput(format!(
+                "Improper SBH prior: prior_scale == 0 requires min_d_sub ({min_d_sub}) + prior_shape ({prior_shape}) > 0"
+            )));
+        }
+    }
     let p_tot = big_x.ncols();
     let y_vec = DVector::from_column_slice(counts);
 
@@ -640,7 +696,11 @@ pub fn loglinear_bf(
             prop_terms[prop_ti] = !is_drop;
             let prop_cols = active_cols_from_terms(&prop_terms, &term_cols);
             let (rev_drop, rev_add) = hierarchical_moves(&norm_terms, &prop_terms);
-            let rev_choices = (rev_drop.len() + rev_add.len()).max(1);
+            let rev_choices = rev_drop.len() + rev_add.len();
+            if rev_choices == 0 {
+                // Unreachable in valid hierarchical lattices, but never fake rev_choices = 1
+                continue;
+            }
             let rho_bot = (1.0 - null_move_prob) / (total_choices as f64);
             let rho_top = (1.0 - null_move_prob) / (rev_choices as f64);
 
@@ -699,20 +759,20 @@ pub fn loglinear_bf(
 
                         let curr_lp = &curr_x * &curr_beta;
                         let prop_lp = &prop_x * &prop_beta;
-                        let top = y_vec.dot(&prop_lp)
-                            - prop_lp.iter().map(|&v| v.clamp(-25.0, 25.0).exp()).sum::<f64>()
-                            + log_prior_beta(&prop_beta, &prop_ip_sub, curr_sig);
-                        let bot = y_vec.dot(&curr_lp)
-                            - curr_lp.iter().map(|&v| v.clamp(-25.0, 25.0).exp()).sum::<f64>()
-                            + log_prior_beta(&curr_beta, &curr_ip_sub, curr_sig);
-                        let jac = log_dmvnorm_prec(&b2_v, &mu1, &sig1_chol);
-                        let log_acc = (rho_top / rho_bot).ln() + top - bot + jac;
-                        let u: f64 = rng.gen_range(1e-15_f64..1.0);
-                        if u.ln() <= log_acc {
-                            curr_terms = prop_terms;
-                            curr_cols = prop_cols;
-                            curr_beta = prop_beta;
-                            rj_accepts += 1;
+                        if let (Some(prop_ll), Some(curr_ll)) =
+                            (poisson_loglik(&y_vec, &prop_lp), poisson_loglik(&y_vec, &curr_lp))
+                        {
+                            let top = prop_ll + log_prior_beta(&prop_beta, &prop_ip_sub, curr_sig);
+                            let bot = curr_ll + log_prior_beta(&curr_beta, &curr_ip_sub, curr_sig);
+                            let jac = log_dmvnorm_prec(&b2_v, &mu1, &sig1_chol);
+                            let log_acc = (rho_top / rho_bot).ln() + top - bot + jac;
+                            let u: f64 = rng.gen_range(1e-15_f64..1.0);
+                            if log_acc.is_finite() && u.ln() <= log_acc {
+                                curr_terms = prop_terms;
+                                curr_cols = prop_cols;
+                                curr_beta = prop_beta;
+                                rj_accepts += 1;
+                            }
                         }
                     } else if let Some((u1, _)) = sample_mvn_from_prec(&mu1, &sig1_prec, &mut rng) {
                         let shifted = &curr_beta - &xwx_inv_xw * (&s_mat * &u1);
@@ -732,20 +792,20 @@ pub fn loglinear_bf(
                         let prop_beta = DVector::from_vec(prop_beta_vec);
                         let curr_lp = &curr_x * &curr_beta;
                         let prop_lp = &prop_x * &prop_beta;
-                        let top = y_vec.dot(&prop_lp)
-                            - prop_lp.iter().map(|&v| v.clamp(-25.0, 25.0).exp()).sum::<f64>()
-                            + log_prior_beta(&prop_beta, &prop_ip_sub, curr_sig);
-                        let bot = y_vec.dot(&curr_lp)
-                            - curr_lp.iter().map(|&v| v.clamp(-25.0, 25.0).exp()).sum::<f64>()
-                            + log_prior_beta(&curr_beta, &curr_ip_sub, curr_sig);
-                        let jac = -log_dmvnorm_prec(&u1, &mu1, &sig1_chol);
-                        let log_acc = (rho_top / rho_bot).ln() + top - bot + jac;
-                        let u: f64 = rng.gen_range(1e-15_f64..1.0);
-                        if u.ln() <= log_acc {
-                            curr_terms = prop_terms;
-                            curr_cols = prop_cols;
-                            curr_beta = prop_beta;
-                            rj_accepts += 1;
+                        if let (Some(prop_ll), Some(curr_ll)) =
+                            (poisson_loglik(&y_vec, &prop_lp), poisson_loglik(&y_vec, &curr_lp))
+                        {
+                            let top = prop_ll + log_prior_beta(&prop_beta, &prop_ip_sub, curr_sig);
+                            let bot = curr_ll + log_prior_beta(&curr_beta, &curr_ip_sub, curr_sig);
+                            let jac = -log_dmvnorm_prec(&u1, &mu1, &sig1_chol);
+                            let log_acc = (rho_top / rho_bot).ln() + top - bot + jac;
+                            let u: f64 = rng.gen_range(1e-15_f64..1.0);
+                            if log_acc.is_finite() && u.ln() <= log_acc {
+                                curr_terms = prop_terms;
+                                curr_cols = prop_cols;
+                                curr_beta = prop_beta;
+                                rj_accepts += 1;
+                            }
                         }
                     }
                 }
@@ -759,10 +819,16 @@ pub fn loglinear_bf(
             let ip_sub = curr_ip.view((1, 1), (d_sub, d_sub));
             let b_sub = curr_beta.rows(1, d_sub);
             let quad = b_sub.dot(&(ip_sub * &b_sub));
-            let shape = (0.5 * ((d_sub as f64) + prior_shape)).max(1e-4);
-            let rate = (0.5 * (prior_scale + quad)).max(1e-8);
-            if let Ok(gdist) = RandGamma::new(shape, 1.0 / rate) {
-                curr_sig = 1.0 / gdist.sample(&mut rng).max(1e-12);
+            let shape = 0.5 * ((d_sub as f64) + prior_shape);
+            let rate = (0.5 * (prior_scale + quad)).max(1e-300);
+            if shape > 0.0 && shape.is_finite() && rate.is_finite() {
+                if let Ok(gdist) = RandGamma::new(shape, 1.0) {
+                    let g_unit = gdist.sample(&mut rng).max(1e-300);
+                    let sig_new = rate / g_unit;
+                    if sig_new.is_finite() && sig_new > 0.0 {
+                        curr_sig = sig_new;
+                    }
+                }
             }
         }
 
@@ -871,9 +937,16 @@ pub fn loglinear_bf(
             let mut t_obs = 0.0;
             let mut t_pred = 0.0;
             for j in 0..n {
-                let mu = eta[j].clamp(-20.0, 20.0).exp().max(1e-8);
+                let mu = if eta[j] > 700.0 {
+                    1e300
+                } else {
+                    eta[j].exp().max(1e-300)
+                };
                 t_obs += (counts[j] - mu).powi(2) / mu;
-                let y_rep = if let Ok(pdist) = RandPoisson::new(mu) {
+                let y_rep = if mu > 1e9 {
+                    let z: f64 = StandardNormal.sample(&mut rng);
+                    (mu + mu.sqrt() * z).round().max(0.0)
+                } else if let Ok(pdist) = RandPoisson::new(mu) {
                     pdist.sample(&mut rng)
                 } else {
                     mu

@@ -5,12 +5,35 @@
 //! by 10x-50x compared to plain pseudo-random draws, while remaining strictly
 //! unbiased and providing valid replicate-based standard errors.
 
+use std::sync::OnceLock;
 use rand::Rng;
 
-const PRIMES: [u64; 32] = [
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
-    101, 103, 107, 109, 113, 127, 131,
-];
+/// Precompute first 512 primes so high-dimensional RQMC never wraps bases (eliminating
+/// 1D-diagonal projection collapse for `m >= 32` effect blocks).
+fn primes_table() -> &'static [u64] {
+    static PRIMES: OnceLock<Vec<u64>> = OnceLock::new();
+    PRIMES.get_or_init(|| {
+        let mut primes = Vec::with_capacity(512);
+        let mut cand = 2u64;
+        while primes.len() < 512 {
+            let mut is_prime = true;
+            for &p in &primes {
+                if p * p > cand {
+                    break;
+                }
+                if cand % p == 0 {
+                    is_prime = false;
+                    break;
+                }
+            }
+            if is_prime {
+                primes.push(cand);
+            }
+            cand += if cand == 2 { 1 } else { 2 };
+        }
+        primes
+    })
+}
 
 /// Radical inverse of `index` in base `base`.
 #[inline]
@@ -30,8 +53,34 @@ fn radical_inverse(mut index: u64, base: u64) -> f64 {
 #[inline]
 pub fn shifted_halton_point(index: u64, shifts: &[f64], out: &mut [f64]) {
     let idx = index + 1;
+    let primes = primes_table();
     for (d, (o, &shift)) in out.iter_mut().zip(shifts.iter()).enumerate() {
-        let base = PRIMES[d % PRIMES.len()];
+        let base = if d < primes.len() {
+            primes[d]
+        } else {
+            // Dynamically continue odd prime search only for extreme dim > 512
+            let mut p = *primes.last().unwrap() + 2;
+            let mut extra = d - primes.len();
+            loop {
+                let mut is_prime = true;
+                for &q in primes {
+                    if q * q > p {
+                        break;
+                    }
+                    if p % q == 0 {
+                        is_prime = false;
+                        break;
+                    }
+                }
+                if is_prime {
+                    if extra == 0 {
+                        break p;
+                    }
+                    extra -= 1;
+                }
+                p += 2;
+            }
+        };
         let u = (radical_inverse(idx, base) + shift).fract();
         // Clamp away from exact 0/1 for safe inverse-CDF transforms
         *o = u.clamp(1e-15, 1.0 - 1e-15);
