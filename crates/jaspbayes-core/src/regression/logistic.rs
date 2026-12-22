@@ -31,6 +31,7 @@ struct LogisticFit {
 
 /// Damped IRLS / Newton-Raphson solver for (optionally weighted) logistic regression `logit(p) = X * beta`.
 /// Column 0 of design matrix is always the intercept `1.0`.
+// @method: reg-logistic-irls
 fn fit_logistic_irls(
     y: &[f64],
     x_cols: &[Vec<f64>],
@@ -279,6 +280,7 @@ fn sigmoid(z: f64) -> f64 {
 /// Uses the strictly positive lower incomplete gamma series when `c < p0` and `P(p0, c)` could
 /// underflow, and the regularized incomplete gamma `gamma_lr(p0, c)` when `P(p0, c)` is O(1)
 /// (always `> 0.5` for `c >= p0`), avoiding both underflow at tiny `c` and overflow at huge `c`.
+// @method: reg-logistic-inc-gamma
 fn log_incomplete_gamma_unit(p0: f64, c: f64) -> Result<f64> {
     if !p0.is_finite() || p0 <= 0.0 || !c.is_finite() || c < 0.0 {
         return Err(BfError::Numerical(format!(
@@ -410,6 +412,7 @@ fn log_tcch_integral_logit(p0: f64, p1: f64, r: f64, theta: f64, c: f64) -> Resu
 
 /// Pure logit-space adaptive GK15 evaluator for the tCCH integral (no dispatch back to
 /// `log_incomplete_gamma_unit`, guaranteeing zero mutual recursion).
+// @method: reg-logistic-tcch-quad
 fn log_tcch_integral_logit_quad(p0: f64, p1: f64, r: f64, theta: f64, c: f64) -> Result<f64> {
     let has_r = r != 0.0 && (theta - 1.0).abs() > 0.0;
     let log_theta = theta.ln();
@@ -714,6 +717,7 @@ fn log_tcch_integral_logit_quad(p0: f64, p1: f64, r: f64, theta: f64, c: f64) ->
 /// Uses exact analytical closed forms for `beta == 2, r == 0` (CCH default & Robust) and
 /// `s == 0, r == 0` Beta normalizing constants, and singularity-free logit-space quadrature
 /// around the exact global mode for all general tCCH priors.
+// @method: reg-logistic-tcch-bf
 fn tcch_log_bf_and_shrinkage(
     k: usize,
     q: f64,
@@ -765,6 +769,7 @@ fn tcch_log_bf_and_shrinkage(
 }
 
 /// Exact `(log_marg, shrinkage)` for `bas_glm_logistic` matching `BAS::bas.glm`.
+// @method: reg-logistic-log-marg
 pub(crate) fn logistic_log_marg_and_shrinkage(
     n: usize,
     k: usize,
@@ -910,6 +915,7 @@ fn evaluate_logistic_model(
 
 /// Run Bayesian Logistic Regression with Bayesian Model Averaging (BMA),
 /// matching `BAS::bas.glm(..., family = binomial())`.
+// @method: reg-bas-glm-logistic
 pub fn bas_glm_logistic(
     y: &[f64],
     x_cols: &[Vec<f64>],

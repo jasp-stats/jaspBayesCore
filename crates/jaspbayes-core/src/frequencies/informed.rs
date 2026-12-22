@@ -536,6 +536,7 @@ fn sample_truncated_beta(a: f64, b: f64, lo: f64, hi: f64, curr: f64, rng: &mut 
 
 /// Meng & Wong (1996) iterative bridge sampling estimator strictly in log-space from
 /// `q11, q12` (target samples) and `q21, q22` (proposal MVN samples). Returns `(logml, re2)`.
+// @method: freq-informed-bridge
 fn meng_wong_bridge(q11: &[f64], q12: &[f64], q21: &[f64], q22: &[f64], maxiter: usize) -> (f64, f64) {
     let n1 = q11.len();
     let n2 = q21.len();
@@ -856,6 +857,7 @@ fn tdir_bounds_at(
     (lo, stick_rem)
 }
 
+// @method: freq-informed-dirichlet-transform
 fn tdir_backtrans_and_logpost(
     xi_mat: &[Vec<f64>],
     clause: &ParsedClause,
@@ -919,6 +921,7 @@ fn tbinom_trans(samples: &[Vec<f64>], clause: &ParsedClause) -> Vec<Vec<f64>> {
         .collect()
 }
 
+// @method: freq-informed-binomial-transform
 fn tbinom_backtrans_and_logpost(
     xi_mat: &[Vec<f64>],
     clause: &ParsedClause,
@@ -962,6 +965,7 @@ fn tbinom_backtrans_and_logpost(
         .collect()
 }
 
+// @method: freq-informed-multinomial-gibbs
 fn sample_multinomial_gibbs(
     clause: &ParsedClause,
     shapes: &[f64],
@@ -1100,6 +1104,7 @@ fn summarize_column_draws(draws: &[f64], ci_level: f64) -> (f64, f64, f64) {
 }
 
 /// Informed Bayesian Multinomial Test (`multibridge::mult_bf_informed`).
+// @method: freq-informed-multinomial-bf
 #[allow(clippy::too_many_arguments)]
 pub fn informed_multinomial_bf(
     counts: &[usize],
@@ -1359,6 +1364,7 @@ pub fn informed_multinomial_bf(
 }
 
 /// Informed Bayesian Multi-Binomial Test (`multibridge::binom_bf_informed`).
+// @method: freq-informed-binomial-bf
 #[allow(clippy::too_many_arguments)]
 pub fn informed_binomial_bf(
     successes: &[usize],

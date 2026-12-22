@@ -50,6 +50,7 @@ fn radical_inverse(mut index: u64, base: u64) -> f64 {
 }
 
 /// Generate a single Cranley-Patterson shifted Halton point in `(0, 1)^dim`.
+// @method: num-qmc-halton
 #[inline]
 pub fn shifted_halton_point(index: u64, shifts: &[f64], out: &mut [f64]) {
     let idx = index + 1;

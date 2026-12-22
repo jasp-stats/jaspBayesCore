@@ -108,6 +108,7 @@ fn sigmoid_c(x: f64) -> f64 {
 /// `U1 = G00/(G00+G01) ~ Beta(a1, b1)` and `U2 = G10/(G10+G11) ~ Beta(a2, b2)` are independent,
 /// and `log OR > 0 <=> U1 > U2`. Integrating in logit `z = ln(u / (1 - u))` yields a strictly
 /// log-concave integrand resolvable to ~12 digits even at `P = 10^{-5000}`.
+// @method: freq-contingency-one-sided-or
 fn log_prob_or_dir(
     y00: f64,
     y01: f64,
@@ -278,6 +279,7 @@ pub fn contingency_table_bf(
 
 /// Extended Bayesian Contingency Table test supporting 2x2 one-sided `Alternative` (`greater`/`less`)
 /// and optional retention of posterior log-OR and Cramér's V draws for density plots.
+// @method: freq-contingency-bf
 #[allow(clippy::too_many_arguments)]
 pub fn contingency_table_bf_ext(
     counts: &[usize],
@@ -623,6 +625,7 @@ pub fn contingency_table_bf_ext(
     })
 }
 
+// @method: freq-contingency-lor-summary
 fn summarize_lor_draws(
     draws: &mut [f64],
     ci_level: f64,

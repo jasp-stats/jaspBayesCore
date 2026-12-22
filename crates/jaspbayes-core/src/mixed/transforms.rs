@@ -14,6 +14,7 @@ use crate::mixed::families::logistic;
 /// Writes `pi` (length `q`), `z` (length `q-1`), `one_m` (`1 - z` computed cancellation-free via
 /// `logistic(-shift)`), and `rem` (length `q-1`, remaining stick before `k`).
 /// Returns `log |det J| + log Dirichlet(pi | conc)` (up to additive constant).
+// @method: mixed-simplex-transform
 pub fn simplex_forward(
     y: &[f64],
     conc: f64,
@@ -102,6 +103,7 @@ pub fn corr_cholesky_dim(q: usize) -> usize {
 /// for the $O(q^2)$ exact backward pass.
 ///
 /// Returns `log |det J_corr| + log LKJCholesky(L_R | eta)` (up to additive constant).
+// @method: mixed-corr-cholesky
 pub fn corr_cholesky_forward(
     u: &[f64],
     q: usize,
@@ -277,6 +279,7 @@ impl DecovCache {
 /// `disp` is `aux` (for families with an auxiliary parameter) or `1.0` (otherwise).
 ///
 /// Returns `log p(tau, pi, L_R) + log |det J|` (up to additive constants).
+// @method: mixed-decov-prior
 pub fn decov_forward(
     u: &[f64],
     disp: f64,
@@ -355,6 +358,7 @@ pub fn decov_forward(
 /// Given upstream `grad_theta_l` (`q x q`, lower triangle used), accumulates gradients into:
 /// - `grad_u` (length `decov_hyper_dim(q)`)
 /// - returns `grad_disp` (contribution to `d/d(disp)`)
+// @method: mixed-decov-vjp
 pub fn decov_backward(
     disp: f64,
     prior: DecovPrior,

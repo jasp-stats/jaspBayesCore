@@ -190,6 +190,7 @@ pub struct CompiledMixedModel {
 
 impl CompiledMixedModel {
     /// Compile and validate a `MixedConfig` against `data`.
+    // @method: mixed-compile-spec
     pub fn compile(data: &DataTable, config: &MixedConfig) -> Result<Self> {
         config.family.validate_link(config.link)?;
         if config.chains == 0 {
@@ -789,6 +790,7 @@ fn build_term_columns(
 /// 1. Every factor component must vary within at least one group (not purely between-group).
 /// 2. If all components are categorical, at least one `(group, cell)` combination must have > 1 observation
 ///    (prevents confounding a within-group factor slope with the residual variance).
+// @method: mixed-prune-slopes
 fn is_random_slope_estimable(
     data: &DataTable,
     group_codes: &[usize],

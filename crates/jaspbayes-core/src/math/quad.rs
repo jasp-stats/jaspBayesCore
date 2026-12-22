@@ -288,6 +288,7 @@ pub(crate) fn quad_finite_pair<F: Fn(f64) -> (f64, f64)>(
 /// total integral against both a 24-panel coarse rule and the known exact `log_norm`, then polishes
 /// each requested quantile with local GK15 Newton-bisection. Returns `None` if verification fails so
 /// callers can fall back to full `quad_log` bisection on pathological / multimodal tails.
+// @method: num-fast-quantiles
 pub(crate) fn fast_quantiles_from_log_density<F: Fn(f64) -> f64>(
     log_h: &F,
     x_mode: f64,
@@ -471,6 +472,7 @@ pub(crate) fn fast_quantiles_from_log_density<F: Fn(f64) -> f64>(
 }
 
 /// Adaptive Gauss-Kronrod integration on a finite interval `[a, b]`.
+// @method: num-quad-finite
 pub fn quad_finite<F: Fn(f64) -> f64>(
     f: F,
     a: f64,
@@ -581,6 +583,7 @@ pub fn quad_finite<F: Fn(f64) -> f64>(
 }
 
 /// Adaptive integration on `[a, +inf)` using transformation `x = a + (1 - t) / t`, `t in (0, 1]`.
+// @method: num-quad-semi-inf
 pub fn quad_semi_inf_upper<F: Fn(f64) -> f64>(
     f: F,
     a: f64,
@@ -670,6 +673,7 @@ pub fn quad_inf<F: Fn(f64) -> f64>(
 /// lands on its boundary), estimates local width `s_eff` via cancellation-free half-width
 /// bracketing, integrates `exp(log_f(best_x + s_eff * z) - best_lf)`, and returns
 /// `(log_integral, rel_error)`.
+// @method: num-quad-log-inf
 pub fn quad_log_inf<F: Fn(f64) -> f64>(
     log_f: F,
     center: f64,
@@ -928,6 +932,7 @@ pub fn quad_log_inf<F: Fn(f64) -> f64>(
 /// Transforms `x = a + exp(u)` (`dx = exp(u) du`) over `u in (-inf, +inf)` and evaluates
 /// `quad_log_inf` around the global peak of `log_f(a + exp(u)) + u` (scanning both wide `u`
 /// grid and optional interior `hint_xs > a`).
+// @method: num-quad-log-semi-inf
 pub fn quad_log_semi_inf_upper<F: Fn(f64) -> f64>(
     log_f: F,
     a: f64,
@@ -1058,6 +1063,7 @@ pub fn quad_log_semi_inf_lower<F: Fn(f64) -> f64>(
 ///
 /// Works reliably even when `[a, b]` is wide (`[-100, 100]`) while the peak has width `1e-4`
 /// or when the true integral is `exp(-2000)`.
+// @method: num-quad-log-finite
 pub fn quad_log_finite<F: Fn(f64) -> f64>(
     log_f: F,
     a: f64,

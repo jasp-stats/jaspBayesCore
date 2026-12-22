@@ -21,6 +21,7 @@ use crate::math::special::log_add_exp;
 use crate::ttest::Alternative;
 
 /// Compute sample Pearson correlation `r` between `x` and `y`.
+// @method: corr-pearson-r
 pub fn pearson_r(x: &[f64], y: &[f64]) -> Result<f64> {
     let n = x.len();
     if n != y.len() || n < 3 {
@@ -130,6 +131,7 @@ fn log_2f1_pos_general(a: f64, b: f64, c: f64, z: f64, ln_1mz: f64, series_cutof
 /// `c - 2*p < 0` extracts the dominant `(1 - r^2)^(c - 2*p)` factor and leaves a convergent
 /// `2F1(a + 0.5, a + 0.5; c; r^2)`. When `2*p <= c` (e.g., `n = 3, kappa = 1` or small `kappa`),
 /// evaluates `2F1(p, p; c; r^2)` directly without Euler's transform!
+// @method: corr-pearson-2f1
 fn log_2f1_pearson_bf(n: f64, a: f64, r2: f64) -> f64 {
     if r2 <= 0.0 {
         return 0.0;
@@ -153,6 +155,7 @@ fn log_2f1_pearson_bf(n: f64, a: f64, r2: f64) -> f64 {
 /// - `z = 0.5 * (1 + rho*r) = exp(log_cosh(u + v) - log_cosh(u) - log_cosh(v) - LN_2)`
 ///
 /// Exact for ALL `u in (-inf, +inf)` (no `[-18, 18]` clamping, zero `1 - rho^2` cancellation!).
+// @method: corr-pearson-lik-ratio
 #[inline]
 fn log_pearson_lik_ratio_u(u: f64, v: f64, n: f64, log_f0: f64) -> f64 {
     let lcu = log_cosh(u);
@@ -171,6 +174,7 @@ fn log_pearson_lik_ratio_u(u: f64, v: f64, n: f64, log_f0: f64) -> f64 {
 }
 
 /// Exact Bayesian Pearson correlation test from sufficient statistics `(r, n)`.
+// @method: corr-pearson-bf
 pub fn pearson_bf_from_stat(
     r: f64,
     n: usize,
@@ -492,6 +496,7 @@ pub fn pearson_bf(
 }
 
 /// Parallel robustness curve of Pearson `log_bf10` across a grid of `kappa` prior widths.
+// @method: corr-pearson-robustness
 pub fn pearson_robustness_curve(
     r: f64,
     n: usize,
@@ -518,6 +523,7 @@ pub fn pearson_sequential(
 }
 
 /// Parallel sequential Pearson `log_bf10` at explicit checkpoints (or `3..=n`) using O(N) prefix sums.
+// @method: corr-pearson-sequential
 pub fn pearson_sequential_at(
     x: &[f64],
     y: &[f64],

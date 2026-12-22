@@ -26,6 +26,7 @@ use crate::math::special::log_add_exp;
 use crate::ttest::Alternative;
 
 /// Compute exact Kendall's tau-b between `x` and `y` (handles ties identically to R's `cor(..., method="kendall")`).
+// @method: corr-kendall-tau
 pub fn kendall_tau_b(x: &[f64], y: &[f64]) -> Result<f64> {
     let n = x.len();
     if n != y.len() || n < 3 {
@@ -90,6 +91,7 @@ fn gudermannian_tau(z: f64) -> f64 {
 }
 
 /// Exact Bayesian Kendall's tau test from sufficient statistics `(tau, n)`.
+// @method: corr-kendall-bf
 pub fn kendall_bf_from_stat(
     tau: f64,
     n: usize,
@@ -372,6 +374,7 @@ pub fn kendall_bf(
 }
 
 /// Parallel robustness curve of Kendall `log_bf10` across a grid of `kappa` prior widths.
+// @method: corr-kendall-robustness
 pub fn kendall_robustness_curve(
     tau: f64,
     n: usize,
@@ -389,6 +392,7 @@ pub fn kendall_robustness_curve(
 }
 
 /// Parallel sequential analysis of Kendall `log_bf10` at explicit checkpoints (or `3..=n`).
+// @method: corr-kendall-sequential
 pub fn kendall_sequential_at(
     x: &[f64],
     y: &[f64],

@@ -132,6 +132,7 @@ pub fn bfmi(energies: &[f64]) -> f64 {
 }
 
 /// Compute Vehtari et al. (2021) rank-normalized split-R-hat, bulk-ESS, and tail-ESS.
+// @method: mixed-vehtari-diagnostics
 pub fn vehtari_rhat_ess(chains: &[Vec<f64>]) -> (f64, f64, f64) {
     if chains.is_empty() || chains[0].len() < 4 {
         return (f64::NAN, f64::NAN, f64::NAN);

@@ -69,6 +69,7 @@ struct GaussianQrSufficient {
 }
 
 impl GaussianQrSufficient {
+    // @method: mixed-gaussian-tsqr
     fn try_build(model: &CompiledMixedModel) -> Option<Self> {
         if model.family != Family::Gaussian || model.link != Link::Identity {
             return None;
@@ -268,6 +269,7 @@ impl LogDensity for MixedLogDensity {
         self.model.layout.total_dim
     }
 
+    // @method: mixed-logp-and-grad
     fn logp_and_grad(
         &mut self,
         theta: &[f64],
@@ -705,6 +707,7 @@ pub fn sample_mixed_model(
     sample_mixed_model_with_progress(model, config, None)
 }
 
+// @method: mixed-nuts-sample
 fn run_single_chain(
     model: Arc<CompiledMixedModel>,
     gauss_qr: Option<Arc<GaussianQrSufficient>>,
@@ -824,6 +827,7 @@ fn run_single_chain(
 }
 
 /// Build a domain-valid initial unconstrained point near the empirical mean with small random jitter.
+// @method: mixed-safe-init
 fn build_safe_init<R: nuts_rs::rand::RngExt>(
     model: &Arc<CompiledMixedModel>,
     gauss_qr: Option<Arc<GaussianQrSufficient>>,

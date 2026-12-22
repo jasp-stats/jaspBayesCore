@@ -209,6 +209,7 @@ fn poisson_loglik(y: &DVector<f64>, eta: &DVector<f64>) -> Option<f64> {
     if ll.is_finite() { Some(ll) } else { None }
 }
 
+// @method: freq-loglinear-map
 fn find_beta_mode(
     x: &DMatrix<f64>,
     y: &[f64],
@@ -435,6 +436,7 @@ fn extract_columns(x: &DMatrix<f64>, cols: &[usize]) -> DMatrix<f64> {
 /// - Main effects (`term.len() == 1`) are always kept in the model (matches `conting::drop_term`).
 /// - An interaction `t` of order `m >= 2` can be added iff it is off and all `(m-1)`-subsets are on.
 /// - An interaction `t` of order `m >= 2` can be dropped iff it is on and no active higher-order term contains it.
+// @method: freq-loglinear-hierarchy
 fn hierarchical_moves(terms: &[Vec<usize>], active: &[bool]) -> (Vec<usize>, Vec<usize>) {
     let mut active_sets: Vec<(usize, BTreeSet<usize>)> = Vec::new();
     for (ti, (&on, t)) in active.iter().zip(terms.iter()).enumerate() {
@@ -476,6 +478,7 @@ fn hierarchical_moves(terms: &[Vec<usize>], active: &[bool]) -> (Vec<usize>, Vec
     (can_drop, can_add)
 }
 
+// @method: freq-loglinear-iwls-mh
 fn iwls_mh_step(
     y: &DVector<f64>,
     curr_x: &DMatrix<f64>,
@@ -559,6 +562,7 @@ fn iwls_mh_step(
 }
 
 /// Bayesian Log-Linear Regression via hierarchical RJMCMC (`conting::bcct`).
+// @method: freq-loglinear-bf
 #[allow(clippy::too_many_arguments)]
 pub fn loglinear_bf(
     counts: &[f64],

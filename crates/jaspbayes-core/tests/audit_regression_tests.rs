@@ -5,7 +5,7 @@ use jaspbayes_core::design::sufficient::MaximalDesign;
 use jaspbayes_core::math::qmc::shifted_halton_point;
 use jaspbayes_core::math::quad::{quad_log_inf, quad_semi_inf_upper};
 use jaspbayes_core::math::special::{
-    gelman_rubin_rhat, log_dnct, log_ndtr, log_norm_ppf, log_pbeta_pair,
+    gelman_rubin_rhat, inv_log_beta_cdf, log_dnct, log_ndtr, log_norm_ppf, log_pbeta_pair,
 };
 use jaspbayes_core::*;
 
@@ -39,6 +39,14 @@ fn audit_math_special_quad_and_qmc() {
     // H3: log_pbeta_pair deep tail at huge (a, b) without Lentz truncation or cancellation
     let lpb = log_pbeta_pair(0.5, 0.5, 90_000.0, 10_000.0);
     assert!(lpb.is_finite() && lpb < -30_000.0, "log_pbeta_pair = {lpb}");
+    // Deep-tail log_beta_prefix (a, b >= 10, x << p = a/(a+b)): must not floor at 0.5 * eps * p
+    let inv_deep = inv_log_beta_cdf(-500.0, 10.0, 50.0);
+    let expected_deep = 1.604_945_668_585_067_6e-23_f64;
+    let rel_deep = (inv_deep - expected_deep).abs() / expected_deep;
+    assert!(
+        rel_deep < 1e-12,
+        "inv_log_beta_cdf(-500, 10, 50) lost deep-tail precision: got {inv_deep:.15e}, rel={rel_deep:.3e}"
+    );
 
     // C5: quad_log_inf exponential outward bracketing locates shifted peak at x = 250
     let (li, _err) = quad_log_inf(|x| -0.5 * (x - 250.0).powi(2), 0.0, 1.0, 1e-10, 128);

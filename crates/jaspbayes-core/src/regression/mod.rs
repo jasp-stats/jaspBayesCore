@@ -84,6 +84,7 @@ impl BasModelPrior {
 
     /// Unnormalized log prior probability of a model with `k` included free predictors
     /// out of `p_free` total free predictors.
+    // @method: reg-model-prior
     pub fn log_prior(&self, k: usize, p_free: usize) -> f64 {
         if p_free == 0 {
             return 0.0;
@@ -421,6 +422,7 @@ pub(crate) struct McmcBmaInfo {
 /// models in log-space. When `mcmc` is `Some(info)` (reversible MC3 search), uses exact full-space
 /// prior probabilities and unbiased post-burn-in MCMC visit frequencies so inclusion probabilities
 /// and `BF_incl` are never distorted by subset renormalization.
+// @method: reg-assemble-bma
 pub(crate) fn assemble_bma(
     evaluated: Vec<EvaluatedModel>,
     names: &[String],
@@ -829,6 +831,7 @@ fn fast_t_cdf_and_pdf(z: f64, df: f64, log_c: f64) -> (f64, f64) {
 }
 
 /// Compute equal-tailed `[q_low, q_high]` of the BMA posterior mixture for column `col`.
+// @method: reg-bma-mixture-ci
 fn bma_mixture_ci(
     evaluated: &[EvaluatedModel],
     post_probs: &[f64],
@@ -1058,6 +1061,7 @@ pub(crate) struct TermSpace {
 }
 
 impl TermSpace {
+    // @method: reg-term-space
     pub fn new(
         p: usize,
         include_always: &[usize],
@@ -1249,6 +1253,7 @@ impl TermSpace {
 
     /// Exact full-space model prior normalization `log_z` and per-column `(log_p_in, log_p_ex)`
     /// respecting grouped terms, forced predictors, and strong marginal heredity constraints.
+    // @method: reg-exact-prior-summary
     pub fn exact_prior_summary(&self, model_prior: &BasModelPrior) -> FullPriorSummary {
         let pf = self.p_free();
         if pf == 0 {

@@ -382,6 +382,7 @@ pub fn build_mixed_fit(
         .expect("build_mixed_fit without progress callback cannot be cancelled")
 }
 
+// @method: mixed-varcorr-ranef
 fn assemble_var_corr_and_ranef(
     compiled: &CompiledMixedModel,
     decoded_chains: &[Vec<DecodedDrawParams>],
@@ -534,6 +535,7 @@ fn assemble_var_corr_and_ranef(
 
 /// Compute `stanova`-equivalent per-term tables (`diff_intercept = true` for deviations,
 /// `false` for marginal means).
+// @method: mixed-stanova-tables
 fn compute_stanova_tables(
     compiled: &CompiledMixedModel,
     fixed_draws: &[Vec<Vec<f64>>],
@@ -727,6 +729,7 @@ impl MixedFit {
     /// - Non-focal factors are averaged equally; non-focal continuous variables are fixed at their mean.
     /// - When `response_scale == true`, applies `link.inverse_link(eta)` draw-by-draw (exact
     ///   Bayesian response-scale transformation matching `emmeans(..., type = "response")` / `regrid`).
+    // @method: mixed-emmeans-emtrends
     pub fn emmeans(
         &self,
         terms: &[String],

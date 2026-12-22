@@ -81,6 +81,7 @@ fn build_tie_blocks(ranks: &[f64]) -> (Vec<usize>, Vec<(usize, usize)>) {
 }
 
 /// Sample Spearman rank correlation `rho_s` between `x` and `y`.
+// @method: corr-spearman-rho
 pub fn spearman_rho(x: &[f64], y: &[f64]) -> Result<f64> {
     if x.len() != y.len() || x.len() < 3 {
         return Err(BfError::InsufficientData(
@@ -106,6 +107,7 @@ fn log_cosh(z: f64) -> f64 {
 /// Exact cancellation-free conditional log-posterior `log p(z | zx, zy)` (up to additive constant)
 /// in Fisher-z `z = atanh(rho)`, using the non-negative sum identity:
 ///   `(sxx + syy - 2*r*sxy) / (1 - r^2) = 0.25*ss_diff*exp(2z) + 0.25*ss_sum*exp(-2z) + 0.5*(sxx + syy)`.
+// @method: corr-spearman-cond-post
 #[inline]
 fn eval_log_post_z(z: f64, nf: f64, a: f64, ss_diff: f64, ss_sum: f64, sum_sq: f64) -> f64 {
     if !z.is_finite() || z.abs() > 350.0 {
@@ -137,6 +139,7 @@ fn grad_hess_log_post_z(z: f64, nf: f64, a: f64, ss_diff: f64, ss_sum: f64) -> (
 
 /// Fast (~1 microsecond) peak-centered log-space half-space integral of `eval_log_post_z`
 /// on `[0, +inf)` (if `positive`) or `(-inf, 0]` (if `!positive`), returning `ln ∫ exp(f(z)) dz`.
+// @method: corr-spearman-rb-integral
 fn log_half_integral_z(nf: f64, a: f64, ss_diff: f64, ss_sum: f64, sum_sq: f64, positive: bool) -> f64 {
     let sgn = if positive { 1.0 } else { -1.0 };
     // Start at unconstrained approximate mode 0.25 * ln(ss_sum / ss_diff), clamped to half-line
@@ -270,6 +273,7 @@ fn log_half_integral_z(nf: f64, a: f64, ss_diff: f64, ss_sum: f64, sum_sq: f64, 
 }
 
 /// Run parallel multi-chain Bayesian Spearman rank correlation test (van Doorn et al., 2020).
+// @method: corr-spearman-bf
 pub fn spearman_bf(
     x: &[f64],
     y: &[f64],

@@ -33,6 +33,7 @@ pub struct MultinomialResult {
 
 /// Compute exact Bayesian Multinomial test `BF10` comparing point null `theta = thetas`
 /// (automatically normalized to sum to 1) against `theta ~ Dirichlet(alphas)`.
+// @method: freq-multinomial-bf
 pub fn multinomial_bf(
     counts: &[usize],
     alphas: &[f64],

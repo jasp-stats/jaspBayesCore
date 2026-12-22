@@ -28,6 +28,7 @@ pub fn hpd_interval(draws: &[f64], prob: f64) -> (f64, f64) {
     hpd_interval_sorted(&s, prob)
 }
 
+// @method: post-hpd-interval
 pub(crate) fn hpd_interval_sorted(sorted: &[f64], prob: f64) -> (f64, f64) {
     let n = sorted.len();
     if n == 0 {
@@ -50,6 +51,7 @@ pub(crate) fn hpd_interval_sorted(sorted: &[f64], prob: f64) -> (f64, f64) {
 }
 
 /// Equal-tailed credible interval `(alpha/2, 1 - alpha/2)` using R Type-7 linear interpolation.
+// @method: post-equal-tailed
 pub fn equal_tailed_interval(draws: &[f64], prob: f64) -> (f64, f64) {
     let s = sorted_finite(draws);
     if s.is_empty() {
@@ -63,6 +65,7 @@ pub fn equal_tailed_interval(draws: &[f64], prob: f64) -> (f64, f64) {
 }
 
 /// Summarize a 1D posterior sample array into mean, SD, median, equal-tailed CI, and HPD interval.
+// @method: post-summarize-draws
 pub fn summarize_draws(draws: &[f64], ci_level: f64) -> PosteriorDrawSummary {
     let s = sorted_finite(draws);
     let n = s.len();

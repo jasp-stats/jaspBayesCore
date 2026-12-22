@@ -119,6 +119,7 @@ pub fn compute_waic_and_loo(log_lik: &[Vec<f64>]) -> FitStats {
 /// zero `S x N` log-likelihood matrix allocation (uses ~96 KiB scratch per Rayon thread
 /// instead of gigabytes on large N) while producing numerically identical results to
 /// `compute_waic_and_loo`.
+// @method: mixed-streaming-loo
 pub fn compute_waic_and_loo_streaming(
     model: &CompiledMixedModel,
     draws: &[&DecodedDrawParams],
@@ -506,6 +507,7 @@ fn gpd_inv_cdf(p: f64, k: f64, sigma: f64) -> f64 {
 /// Zhang & Stephens (2009) empirical Bayes Generalized Pareto estimator as implemented in
 /// the R `loo` package (`loo:::gpdfit`), including the weak prior shrinkage toward `k = 0.5`
 /// for small tail sizes `M`.
+// @method: mixed-psis-gpd
 fn gpdfit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
     let n = x_sorted.len();
     let nf = n as f64;

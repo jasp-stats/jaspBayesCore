@@ -32,6 +32,7 @@ pub fn log1p_minus_x(u: f64) -> f64 {
 
 /// Stirling's series correction `Delta(x) = ln Gamma(x) - ((x - 0.5) * ln(x) - x + 0.5 * ln(2*pi))`.
 /// Exact to full `f64` precision for all `x > 0` up to `x = 1e300` without cancellation.
+// @method: special-stirling-corr
 #[inline]
 pub fn stirling_corr(x: f64) -> f64 {
     if x >= 10.0 {
@@ -94,6 +95,7 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
 }
 
 /// Numerically stable `log(1 - exp(-x))` for `x >= 0` (Maechler 2012).
+// @method: special-log1mexp
 #[inline]
 pub fn log1mexp(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
@@ -112,6 +114,7 @@ pub fn log1mexp(x: f64) -> f64 {
 /// Exact `ln(sum_{j != idx} exp(log_probs[j]))` for normalized log-probabilities
 /// (`logsumexp(log_probs) == 0`), in amortized O(1) per element (O(M) total across all M models)
 /// with zero cancellation even when `log_probs[idx]` is within `1e-300` of 0.
+// @method: special-log-complement
 pub fn log_complement_norm_prob(
     log_probs: &[f64],
     idx: usize,
@@ -172,6 +175,7 @@ pub fn norm_ppf(p: f64, mean: f64, sd: f64) -> f64 {
 
 /// Location-scale Student-t log-PDF: `T(location, scale, df)`.
 /// Cancellation-free for arbitrarily large `df` (up to `1e300`) and overflow-safe for huge `|x|`.
+// @method: special-log-dt
 #[inline]
 pub fn log_dt_scaled(x: f64, location: f64, scale: f64, df: f64) -> f64 {
     let z = (x - location) / scale;
@@ -511,6 +515,7 @@ pub fn gelman_rubin_rhat(chains: &[Vec<f64>]) -> f64 {
 /// Sample from `Normal(mean, sd)` truncated to `[lower, upper]` without tail pinning or
 /// boundary violation. Uses exact inverse-CDF in the bulk, log-space `log_ndtr`/`log_norm_ppf`
 /// in moderate tails, and Robert (1995) shifted-exponential rejection sampling in extreme tails.
+// @method: special-trunc-norm
 pub fn sample_trunc_norm_exact<R: Rng>(
     lower: f64,
     upper: f64,
@@ -624,6 +629,7 @@ pub fn sample_mean_sd(xs: &[f64]) -> (f64, f64) {
 }
 
 /// Underflow-free `ln(Phi(z))` (standard normal log-CDF) accurate across all `z in R`.
+// @method: special-log-ndtr
 #[inline]
 pub fn log_ndtr(z: f64) -> f64 {
     if z.is_nan() {
@@ -659,6 +665,7 @@ pub fn log_norm_sf(x: f64, mean: f64, sd: f64) -> f64 {
 }
 
 /// Log-space inverse normal CDF given `log_p <= 0`, handling BOTH extreme left and right tails.
+// @method: special-log-norm-ppf
 #[inline]
 pub fn log_norm_ppf(log_p: f64, mean: f64, sd: f64) -> f64 {
     if log_p.is_nan() {
@@ -705,10 +712,23 @@ fn log_beta_prefix(x: f64, y: f64, a: f64, b: f64) -> f64 {
         let ab = a + b;
         let p = a / ab;
         let q = b / ab;
-        // a*ln(x/p) + b*ln(y/q) = a*log1p_minus_x((x-p)/p) + b*log1p_minus_x((y-q)/q)
+        // a*ln(x/p) + b*ln(y/q) = a*(ln(x/p) - u_a) + b*(ln(y/q) - u_b), since a*u_a + b*u_b == 0.
+        // Near x ~= p (|u| < 0.1) use cancellation-free Horner series `log1p_minus_x(u)`.
+        // Far in the deep tail (|u| >= 0.1, e.g. x << p where u_a -> -1 and 1 + u_a underflows),
+        // evaluate `ln(x) - ln(p) - u` directly so precision survives down to x ~ 1e-300.
         let u_a = (x - p) / p;
         let u_b = (y - q) / q;
-        let kl = a * log1p_minus_x(u_a) + b * log1p_minus_x(u_b);
+        let term_a = if u_a.abs() < 0.1 {
+            log1p_minus_x(u_a)
+        } else {
+            x.ln() - p.ln() - u_a
+        };
+        let term_b = if u_b.abs() < 0.1 {
+            log1p_minus_x(u_b)
+        } else {
+            y.ln() - q.ln() - u_b
+        };
+        let kl = a * term_a + b * term_b;
         kl + 0.5 * (a * (b / ab)).ln() - LN_SQRT_2PI - stirling_corr(a) - stirling_corr(b)
             + stirling_corr(ab)
     } else if a >= 10.0 && b < 10.0 {
@@ -824,6 +844,7 @@ fn log_pbeta_cf_lower_pair(x: f64, y: f64, a: f64, b: f64) -> f64 {
 
 /// Two-argument regularized incomplete beta log-CDF `ln I_x(a, b)` taking `(x, y = 1 - x)`
 /// explicitly to avoid `1 - x` cancellation when `x -> 1`.
+// @method: special-log-pbeta
 pub fn log_pbeta_pair(x: f64, y: f64, a: f64, b: f64) -> f64 {
     if x.is_nan() || y.is_nan() || a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -858,6 +879,7 @@ pub fn log_pbeta_upper(x: f64, a: f64, b: f64) -> f64 {
 }
 
 /// Invert `ln I_x(a, b) == log_p` on `x in (0, 1)` without 1e-15 probability clamping or `1 - x` cancellation.
+// @method: special-inv-log-beta
 pub fn inv_log_beta_cdf(log_p: f64, a: f64, b: f64) -> f64 {
     if log_p.is_nan() || a.is_nan() || b.is_nan() {
         return f64::NAN;

@@ -314,6 +314,7 @@ pub struct ObsEval {
 /// - `aux`: positive dispersion parameter (ignored if `!family.has_aux()`).
 ///
 /// Returns `None` if parameters leave the valid numerical domain (clean HMC rejection).
+// @method: mixed-eval-obs
 #[inline]
 pub fn eval_obs(
     family: Family,
@@ -496,6 +497,7 @@ pub fn eval_obs(
     }
 }
 
+// @method: mixed-eval-binomial
 #[inline]
 fn eval_binomial_obs(link: Link, k: f64, n: f64, eta: f64, log_binom: f64) -> Option<ObsEval> {
     match link {

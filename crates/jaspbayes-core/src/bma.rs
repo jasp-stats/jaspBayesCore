@@ -81,6 +81,7 @@ pub struct ModelPosteriorsResult {
 ///
 /// Uses leave-one-out `logsumexp` so `BF_M = [P(M|data)/P(not M|data)] / [P(M)/P(not M)]`
 /// never suffers catastrophic `1 - P(M|data)` cancellation when one model dominates.
+// @method: bma-model-posteriors
 pub fn compute_model_posteriors(
     log_evidence: &[f64],
     prior_probs: &[f64],
@@ -194,6 +195,7 @@ pub struct InclusionBfResult {
 /// All-models inclusion Bayes factors strictly in log-space (zero `1 - p` cancellation).
 ///
 /// `which_flat` is a row-major `n_models x p` binary indicator matrix (`> 0` means included).
+// @method: bma-inclusion-bfs
 pub fn inclusion_bfs(
     which_flat: &[u8],
     n_models: usize,
@@ -284,6 +286,7 @@ pub fn inclusion_bfs(
 ///
 /// Normalizes `p_incl_prior`, `p_excl_prior`, `p_incl`, and `p_excl` over the matched pair
 /// subset via `logaddexp`, preserving exact odds identity even in truncated model spaces.
+// @method: bma-matched-inclusion-bfs
 pub fn matched_inclusion_bfs(
     which_flat: &[u8],
     n_models: usize,
@@ -421,6 +424,7 @@ pub struct SelectedBmaModels {
 /// `target_mass` (or all models with relative mass `>= min_prob` are included, up to
 /// `max_models`). When `model_terms` is supplied, also guarantees that every term ID with
 /// posterior inclusion mass `>= 1e-4` has its highest-posterior model represented.
+// @method: bma-select-models
 pub fn select_bma_model_indices(
     probs: &[f64],
     model_terms: Option<&[Vec<usize>]>,
@@ -525,6 +529,7 @@ pub fn select_bma_model_indices(
 }
 
 /// Exact R Type-7 quantile on an already-sorted non-empty slice of finite values.
+// @method: bma-quantile-type7
 #[inline]
 pub(crate) fn sorted_quantile_type7(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
@@ -543,6 +548,7 @@ pub(crate) fn sorted_quantile_type7(sorted: &[f64], p: f64) -> f64 {
 }
 
 /// Exact deterministic weighted empirical CDF quantiles preserving point masses & skewness.
+// @method: bma-weighted-quantiles
 pub fn weighted_empirical_quantiles(
     draw_arrays: &[&[f64]],
     weights: &[f64],
@@ -619,6 +625,7 @@ pub fn weighted_empirical_quantiles(
 }
 
 /// Silverman-bandwidth weighted Gaussian KDE on pooled empirical draws (O(1) extra memory).
+// @method: bma-weighted-kde
 pub fn weighted_empirical_kde(
     grid: &[f64],
     draw_arrays: &[&[f64]],

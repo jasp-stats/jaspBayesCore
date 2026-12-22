@@ -92,6 +92,7 @@ fn sigmoid(x: f64) -> f64 {
 /// Uses Newton's method to locate the unique concave mode `beta_hat(psi)` and curvature `scale`,
 /// then integrates directly over `[beta_hat - 11*scale, beta_hat + 11*scale]` via Gauss-Kronrod
 /// (typically converges to 12+ digits in 1–2 GK15 panels).
+// @method: freq-abtest-inner-beta
 fn log_inner_beta_integral(
     psi: f64,
     y1: f64,
@@ -204,6 +205,7 @@ fn log_inner_beta_integral(
 }
 
 /// Compute exact Bayesian A/B test Bayes factors and posterior summary for log odds ratio `psi`.
+// @method: freq-abtest-bf
 pub fn ab_test_bf(
     y1: usize,
     n1: usize,

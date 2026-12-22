@@ -187,6 +187,7 @@ fn push_positive_quad_log_roots(qa: f64, qb: f64, qc: f64, out: &mut Vec<f64>) {
 /// Uses a zero-allocation, self-verifying 2-panel G7-K15 fast path computing `(I_0, I_1)` in a
 /// single pass (~30 nodes total) whenever unimodal with certified Kronrod error `< 1e-9` and
 /// tail decay `< exp(-32)`, falling back seamlessly to multi-panel adaptive GK15 otherwise.
+// @method: reg-linear-g-quad
 fn exact_log_g_integral_and_weight<F, G, W>(
     log_h: F,
     grad_and_neg_hess: G,
@@ -370,6 +371,7 @@ struct LinearSuffStats {
 }
 
 impl LinearSuffStats {
+    // @method: reg-linear-suff-stats
     fn from_data(y: &[f64], x_cols: &[Vec<f64>], weights: Option<&[f64]>) -> Result<Self> {
         let n = y.len();
         let p = x_cols.len();
@@ -471,6 +473,7 @@ impl LinearSuffStats {
 
 /// Evaluate exact `(log_marg, shrinkage)` for a linear model with `k` predictors and `r2`.
 /// Matches `BAS::bas.lm` across all 8 priors.
+// @method: reg-linear-log-marg
 pub(crate) fn linear_log_marg_and_shrinkage(
     n: usize,
     k: usize,
@@ -804,6 +807,7 @@ fn solve_positive_quadratic(a: f64, b: f64, c: f64) -> Option<f64> {
     }
 }
 
+// @method: reg-linear-eval-model
 fn evaluate_linear_model(
     suff: &LinearSuffStats,
     mask: &[bool],
@@ -933,6 +937,7 @@ fn evaluate_linear_model(
 
 /// Run Bayesian Linear Regression with Bayesian Model Averaging (BMA),
 /// matching `BAS::bas.lm`.
+// @method: reg-bas-lm
 pub fn bas_lm(
     y: &[f64],
     x_cols: &[Vec<f64>],

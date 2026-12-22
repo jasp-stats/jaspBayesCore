@@ -32,6 +32,7 @@ pub struct BinomialResult {
 
 /// Compute exact Bayesian Binomial test `BF10` comparing `H0: theta = theta0` against
 /// `H1: theta ~ Beta(prior_a, prior_b)` (optionally truncated to `theta > theta0` or `theta < theta0`).
+// @method: freq-binomial-bf
 pub fn binomial_bf(
     successes: usize,
     trials: usize,
@@ -167,6 +168,7 @@ pub fn binomial_bf(
 }
 
 /// Parallel sequential Bayesian binomial trajectory (`log_bf10` as Bernoulli trials arrive).
+// @method: freq-binomial-sequential
 pub fn binomial_sequential(
     is_success: &[bool],
     checkpoints: Option<&[usize]>,
