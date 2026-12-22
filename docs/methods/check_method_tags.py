@@ -73,6 +73,15 @@ def lint_github_math(md_files: list[pathlib.Path]) -> int:
             print(f"ERROR: raw $$ display math in {rel} (use fenced ```math blocks for GitHub safety)", file=sys.stderr)
             errors += 1
 
+        for m in re.finditer(r"```math\n(.*?)```", raw, re.DOTALL):
+            for tm in re.finditer(r"\\(?:text|texttt|textrm)\{([^}]*)\}", m.group(1)):
+                if re.search(r"(?<!\\)_", tm.group(1)):
+                    print(
+                        f"ERROR: unescaped '_' inside text macro in math block of {rel}: {tm.group(0)}",
+                        file=sys.stderr,
+                    )
+                    errors += 1
+
         for ln_no, line in enumerate(stripped.splitlines(), 1):
             if hyphen_open_re.search(line) or hyphen_close_re.search(line):
                 print(f"ERROR: hyphen attached to inline $ in {rel}:{ln_no} -> {line.strip()[:100]}", file=sys.stderr)
@@ -80,12 +89,20 @@ def lint_github_math(md_files: list[pathlib.Path]) -> int:
             is_table = line.strip().startswith("|")
             for m in inline_math_re.finditer(line):
                 body = m.group(1)
-                if re.search(r"\\[!,:;\{\}]|\\\\|\*", body):
+                # GFM strips '\' before ANY ASCII punctuation inside inline $...$, and pairs '*' into italics!
+                if re.search(r"\\[^A-Za-z\s]|\*", body):
                     print(
-                        f"ERROR: GFM-unsafe escape/asterisk in inline math at {rel}:{ln_no} -> ${body}$",
+                        f"ERROR: GFM-unsafe backslash-punctuation or '*' in inline math at {rel}:{ln_no} -> ${body}$",
                         file=sys.stderr,
                     )
                     errors += 1
+                for tm in re.finditer(r"\\(?:text|texttt|textrm)\{([^}]*)\}", body):
+                    if "_" in tm.group(1):
+                        print(
+                            f"ERROR: '_' inside text macro in inline math at {rel}:{ln_no} -> {tm.group(0)}",
+                            file=sys.stderr,
+                        )
+                        errors += 1
                 if is_table and re.search(r"(?<!\\)\|", body):
                     print(f"ERROR: raw '|' in table inline math at {rel}:{ln_no} (use \\mid)", file=sys.stderr)
                     errors += 1

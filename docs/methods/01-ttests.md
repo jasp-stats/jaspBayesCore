@@ -279,7 +279,7 @@ z_i \mid d_i = 0,\, \delta \;\sim\; \mathcal{TN}\!\bigl(\delta, 1;\; -b_0,\, +b_
 where $b_0$ is the smallest absolute latent value among all non-zero observations (shrinking $\mathrm{BF}_{10}$ appropriately toward $\mathcal{H}_0$ as exact ties at zero accumulate), while the reported classical $W^+$ statistic sums positive ranks over non-zero differences only.
 
 **Gibbs Sampling Mechanics (`wilcoxon.rs`):**
-- Chains: $C = \max(2, \text{n\_chains})$ (JASP default $5$); post-burn-in draws per chain: $S = \max(50, \text{n\_samples})$ (default $1000$); burn-in: $B = \max(\lfloor S/4 \rfloor, 200)$; latent inner sweeps per outer step: `n_gibbs_inner = 10` (with deterministic per-chain seeding).
+- Chains: $C = \max(2, n_{\mathrm{chains}})$ (JASP default $5$); post-burn-in draws per chain: $S = \max(50, n_{\mathrm{samples}})$ (default $1000$); burn-in: $B = \max(\lfloor S/4 \rfloor, 200)$; latent inner sweeps per outer step: `n_gibbs_inner = 10` (with deterministic per-chain seeding).
 - Conditional updates for each $z_i$ draw from exact truncated normal $\mathcal{TN}(\mu, 1; a, b)$ using Robert (1995) exponential proposal rejection in extreme tails.
 - Given latent scores $z$ and scale parameter $g$, the full conditional of $\delta$ is exact Gaussian:
 
