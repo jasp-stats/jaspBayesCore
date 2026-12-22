@@ -17,20 +17,20 @@
 
 **Code anchors:** `@method:design-orthonormal-contrasts` (`design/contrasts.rs :: orthonormal_sum_to_zero`), `@method:design-term-block` (`design/contrasts.rs :: build_term_block`).
 
-Following Rouder, Morey, Speckman, & Province (2012), every fixed factor with $a \ge 2$ levels is encoded onto the $(a-1)$-dimensional sum-to-zero subspace via an orthonormal contrast matrix $Q_a \in \mathbb{R}^{a \times (a-1)}$ satisfying $Q_a^\top Q_a = I_{a-1}$ and $\mathbf{1}_a^\top Q_a = \mathbf{0}_{a-1}^\top$. Rather than numerical eigendecomposition of $I_a - \frac{1}{a}\mathbf{1}_a\mathbf{1}_a^\top$, `jaspBayesCore` constructs deterministic closed-form **normalized Helmert contrasts** in $O(a^2)$: for column $c \in \{0,\dots,a-2\}$ with $k = c + 1$,
+Following Rouder, Morey, Speckman, & Province (2012), every fixed factor with $a \ge 2$ levels is encoded onto the $(a-1)$ dimensional sum-to-zero subspace via an orthonormal contrast matrix $Q_a \in \mathbb{R}^{a \times (a-1)}$ satisfying $Q_a^\top Q_a = I_{a-1}$ and $\mathbf{1}_a^\top Q_a = \mathbf{0}_{a-1}^\top$. Rather than numerical eigendecomposition of $I_a - \frac{1}{a}\mathbf{1}_a\mathbf{1}_a^\top$, `jaspBayesCore` constructs deterministic closed-form **normalized Helmert contrasts** in $O(a^2)$: for column $c \in \lbrace 0,\dots,a-2\rbrace$ with $k = c + 1$,
 
-$$
+```math
 (Q_a)_{r,c} = \begin{cases}
 \dfrac{1}{\sqrt{k(k+1)}} & 0 \le r \le c, \\[8pt]
 -\dfrac{k}{\sqrt{k(k+1)}} & r = c + 1, \\[4pt]
 0 & r > c + 1.
 \end{cases}
 \tag{0.1}
-$$
+```
 
-Because the isotropic $g$-prior $\beta_j \mid g_j, \sigma^2 \sim \mathcal{N}(0, g_j\sigma^2 I_{p_j})$ is strictly invariant under orthogonal transformations of the contrast basis, normalized Helmert contrasts produce the **exact same marginal likelihood and full-level posterior** as Rouder et al.'s eigen-contrasts while eliminating platform-dependent eigenvector sign flips. For $a = 2$, $Q_2 = (1/\sqrt{2}, -1/\sqrt{2})^\top$, so `rscale_fixed = 0.5` yields the exact two-sample JZS $t$-test with $r = \sqrt{2}/2$ (verified to `2.22e-16`).
+Because the isotropic $g$ prior $\beta_j \mid g_j, \sigma^2 \sim \mathcal{N}(0, g_j\sigma^2 I_{p_j})$ is strictly invariant under orthogonal transformations of the contrast basis, normalized Helmert contrasts produce the **exact same marginal likelihood and full-level posterior** as Rouder et al.'s eigen-contrasts while eliminating platform-dependent eigenvector sign flips. For $a = 2$, $Q_2 = (1/\sqrt{2}, -1/\sqrt{2})^\top$, so `rscale_fixed = 0.5` yields the exact two-sample JZS $t$ test with $r = \sqrt{2}/2$ (verified to `2.22e-16`).
 
-- **Random factors** ($a$ groups, `FactorKind::Random` or zero-allocation `Column::RandomIndex`): unreduced $a$-column indicator matrix $I_a$.
+- **Random factors** ($a$ groups, `FactorKind::Random` or zero-allocation `Column::RandomIndex`): unreduced $a$ column indicator matrix $I_a$.
 - **Continuous covariates**: sample-mean centered $x_i - \bar{x}$ (zero-variance covariates are rejected).
 - **Interactions**: row-wise Kronecker (**Khatri–Rao**) product $M_1 \odot M_2$ for the design matrix and standard Kronecker product $U_1 \otimes U_2$ for un-reduction back to full cell effects. When a pure random interaction involves one random grouping variable (e.g., `subject:rm_factor`), the random variable is placed first so columns are contiguous per subject (`cols_per_group` $= \prod (a_j - 1)$).
 - **Term classification precedence** (matching `BayesFactor:::termTypes`): `Continuous` (any continuous component, including `factor:covariate`) $>$ `Random` ($\ge 1$ random component, no continuous) $>$ `Fixed`.
@@ -42,34 +42,34 @@ Because the isotropic $g$-prior $\beta_j \mid g_j, \sigma^2 \sim \mathcal{N}(0, 
 
 **Code anchors:** `@method:design-slice-submodel` (`design/sufficient.rs :: slice_submodel`), `@method:design-cont-whitening` (`design/sufficient.rs :: compute_cont_whitening`).
 
-Matching `BayesFactor::nWayAOV`, every fixed or random term receives its own $g$-prior block, whereas **all continuous terms** in a submodel (main covariates and `factor:covariate` interactions, total width $p_c$) are merged into a **single Zellner block** sharing $g_c$ with scale $r_c$ (default `rscale_cont = sqrt(2)/4 ≈ 0.3536`, or JASP QML default `0.354`). Letting $\tilde{X}_c = (I_N - \frac{1}{N}\mathbf{1}\mathbf{1}^\top)X_c$ and $P_c = \frac{1}{N}\tilde{X}_c^\top\tilde{X}_c \in \mathbb{R}^{p_c \times p_c}$, the Zellner prior $\beta_c \mid g_c, \sigma^2 \sim \mathcal{N}(0, g_c\sigma^2 P_c^{-1})$ is mapped to isotropic coordinates $\gamma_c = T_c^{-1}\beta_c \sim \mathcal{N}(0, g_c\sigma^2 I_{p_c})$ via whitening $Z_c = \tilde{X}_c T_c$:
+Matching `BayesFactor::nWayAOV`, every fixed or random term receives its own $g$ prior block, whereas **all continuous terms** in a submodel (main covariates and `factor:covariate` interactions, total width $p_c$) are merged into a **single Zellner block** sharing $g_c$ with scale $r_c$ (default `rscale_cont = sqrt(2)/4 ≈ 0.3536`, or JASP QML default `0.354`). Letting $\tilde{X}_c = (I_N - \frac{1}{N}\mathbf{1}\mathbf{1}^\top)X_c$ and $P_c = \frac{1}{N}\tilde{X}_c^\top\tilde{X}_c \in \mathbb{R}^{p_c \times p_c}$, the Zellner prior $\beta_c \mid g_c, \sigma^2 \sim \mathcal{N}(0, g_c\sigma^2 P_c^{-1})$ is mapped to isotropic coordinates $\gamma_c = T_c^{-1}\beta_c \sim \mathcal{N}(0, g_c\sigma^2 I_{p_c})$ via whitening $Z_c = \tilde{X}_c T_c$:
 
-$$
+```math
 T_c = \begin{cases}
 R_c^{-1} & \text{if } P_c = R_c^\top R_c \text{ is SPD (Cholesky fast path)}, \\[6pt]
-V \operatorname{diag}\!\bigl(\lambda_i^{-1/2}\mathbf{1}[\lambda_i > 10^{-12}\lambda_{\max}]\bigr) V^\top & \text{if } P_c \text{ is rank-deficient (symmetric Moore–Penrose fallback)}.
+V \mathrm{diag}\!\bigl(\lambda_i^{-1/2}\mathbf{1}[\lambda_i > 10^{-12}\lambda_{\max}]\bigr) V^\top & \text{if } P_c \text{ is rank-deficient (symmetric Moore–Penrose fallback)}.
 \end{cases}
 \tag{0.2}
-$$
+```
 
 Posterior draws are mapped back to original covariate units via $\beta_c = T_c \gamma_c$.
 
 ---
 
-### 0.3 $O(1)$-Memory Pattern-Collapsed Streaming Sufficient Statistics — Eq. `(0.3)`
+### 0.3 $O(1)$ Memory Pattern-Collapsed Streaming Sufficient Statistics — Eq. `(0.3)`
 
 **Code anchors:** `@method:design-streaming-table` (`design/sufficient.rs :: try_build_from_table`), `@method:design-streaming-wide` (`design/sufficient.rs :: build_from_wide`).
 
 To enforce exact shift and scale invariance ($y \mapsto a y + b$, $a > 0$) and avoid materializing $N \times S$ random-effect matrices, `StreamingMaximalDesign` computes the response mean $\bar{y}$ and sum of squares $S_{yy} = \sum_i (y_i - \bar{y})^2$ in a parallel two-pass chunked scan and normalizes to unit-norm centered residuals:
 
-$$
+```math
 \hat{y}_i = \frac{y_i - \bar{y}}{\sqrt{S_{yy}}},
 \qquad
 \|\hat{y}\|^2 = 1,
 \qquad
 \mathbf{1}_N^\top \hat{y} = 0.
 \tag{0.3}
-$$
+```
 
 For models with zero or one random grouping factor (covering all between-subjects ANOVA/ANCOVA and all single-subject-factor RM-ANOVA/RM-ANCOVA, with or without random slopes and unbalanced/missing cells):
 - **Wide RM zero-copy path (`build_from_wide`):** Reads raw cell slices directly with **zero melting** and folds all $S$ subjects into a single **`PatternCluster::Collapsed`** ($M = 1$ pattern) in $< 1\text{ MB}$ working RAM even for $S = 10^7$ subjects.
@@ -77,7 +77,7 @@ For models with zero or one random grouping factor (covering all between-subject
 
 ---
 
-## 1. Multi-$g$ Marginal Likelihood & Block-Schur Reduction
+## 1. Multi-g Marginal Likelihood & Block-Schur Reduction
 
 ### 1.1 Hierarchical Model & Unconstrained $u = \ln g$ Prior — Eq. `(1.1)`
 
@@ -85,7 +85,7 @@ For models with zero or one random grouping factor (covering all between-subject
 
 For a candidate model with $m$ variance-component blocks of widths $p_1,\dots,p_m$ ($p = \sum_{j=1}^m p_j$, prior scales $r_1,\dots,r_m > 0$):
 
-$$
+```math
 y = \mu\mathbf{1}_N + X\beta + \varepsilon,
 \quad
 \varepsilon \sim \mathcal{N}(0, \sigma^2 I_N),
@@ -93,47 +93,47 @@ y = \mu\mathbf{1}_N + X\beta + \varepsilon,
 p(\mu, \sigma^2) \propto \frac{1}{\sigma^2},
 \quad
 \beta_j \mid g_j, \sigma^2 \stackrel{\text{ind}}{\sim} \mathcal{N}(0, g_j\sigma^2 I_{p_j}),
-$$
+```
 
-with independent scaled-inverse-$\chi^2(1, r_j^2)$ priors on each $g_j > 0$. Transforming to unconstrained coordinates $u_j = \ln g_j \in [-700, 700]$ (Jacobian $+u_j$) yields:
+with independent scaled inverse $\chi^2(1, r_j^2)$ priors on each $g_j > 0$. Transforming to unconstrained coordinates $u_j = \ln g_j \in [-700, 700]$ (Jacobian $+u_j$) yields:
 
-$$
+```math
 \ln p(u_j \mid r_j) = \ln r_j - \frac{1}{2}\ln(2\pi) - \frac{1}{2}u_j - \frac{r_j^2}{2}\, e^{-u_j}.
 \tag{1.1}
-$$
+```
 
 ### 1.2 Conditional Log-Bayes Factor $\ln h(g)$ — Eq. `(1.2)`
 
 **Code anchors:** `@method:lm-eval-eigen-1d` (`lm/integrand.rs :: eval_eigen_1d`), `@method:lm-eval-dense` (`lm/integrand.rs :: eval_dense`).
 
-Integrating out $(\mu, \beta, \sigma^2)$ yields the exact Rouder et al. (2012, Eq. 9 & Eq. 19) conditional log-Bayes factor relative to the intercept-only null $M_0: y = \mu\mathbf{1}_N + \varepsilon$, where $D_g = \operatorname{blkdiag}(g_1 I_{p_1}, \dots, g_m I_{p_m})$ and $A(g) = \tilde{X}^\top\tilde{X} + D_g^{-1}$:
+Integrating out $(\mu, \beta, \sigma^2)$ yields the exact Rouder et al. (2012, Eq. 9 & Eq. 19) conditional log-Bayes factor relative to the intercept-only null $M_0: y = \mu\mathbf{1}_N + \varepsilon$, where $D_g = \mathrm{blkdiag}(g_1 I_{p_1}, \dots, g_m I_{p_m})$ and $A(g) = \tilde{X}^\top\tilde{X} + D_g^{-1}$:
 
-$$
+```math
 \ln h(g) = -\frac{1}{2}\Bigl(\ln|D_g| + \ln|A(g)|\Bigr) - \frac{N - 1}{2}\ln\!\bigl(1 - R^2(g)\bigr),
 \qquad
 R^2(g) = \frac{\tilde{y}^\top\tilde{X}\,A(g)^{-1}\tilde{X}^\top\tilde{y}}{S_{yy}},
 \tag{1.2}
-$$
+```
 
-and $\mathrm{BF}_{10} = \int_{\mathbb{R}^m} \exp\bigl(\ln h(e^u) + \sum_{j=1}^m \ln p(u_j \mid r_j)\bigr)\, du$. To prevent catastrophic $1 - R^2(g)$ subtraction when fits approach $R^2 \approx 1$:
-- **1D eigendecomposition (`eval_eigen_1d`, $m = 1$, no Schur):** Diagonalizes $\tilde{X}^\top\tilde{X} = V\operatorname{diag}(\lambda_i)V^\top$ once ($\lambda_i > 10^{-12}\lambda_{\max}$, $w_i = z_i^2/\lambda_i$, $\mathrm{RSS}_{\mathrm{OLS}} = \max(0, S_{yy} - \sum w_i)$) and evaluates $\ln|D_g| + \ln|A(g)| = \sum \ln(1 + g\lambda_i)$ and $1 - R^2(g) = S_{yy}^{-1}\bigl(\mathrm{RSS}_{\mathrm{OLS}} + \sum w_i / (1 + g\lambda_i)\bigr)$ in $O(p)$ time with overflow guards at $\ln(g\lambda_i) \in \{-37, +37\}$.
+and $\mathrm{BF}_{10} = \int_{\mathbb{R}^m} \exp\bigl(\ln h(e^u) + \sum_{j=1}^m \ln p(u_j \mid r_j)\bigr) du$. To prevent catastrophic $1 - R^2(g)$ subtraction when fits approach $R^2 \approx 1$:
+- **1D eigendecomposition (`eval_eigen_1d`, $m = 1$, no Schur):** Diagonalizes $\tilde{X}^\top\tilde{X} = V\mathrm{diag}(\lambda_i)V^\top$ once ($\lambda_i > 10^{-12}\lambda_{\max}$, $w_i = z_i^2/\lambda_i$, $\mathrm{RSS}_{\mathrm{OLS}} = \max(0, S_{yy} - \sum w_i)$) and evaluates $\ln|D_g| + \ln|A(g)| = \sum \ln(1 + g\lambda_i)$ and $1 - R^2(g) = S_{yy}^{-1}\bigl(\mathrm{RSS}_{\mathrm{OLS}} + \sum w_i / (1 + g\lambda_i)\bigr)$ in $O(p)$ time with overflow guards at $\ln(g\lambda_i) \in \lbrace -37, +37\rbrace$.
 - **Dense Cholesky (`eval_dense`, $m \ge 2$, no Schur):** Precomputes $(\hat{\beta}_{\mathrm{OLS}}, \mathrm{RSS}_{\mathrm{OLS}})$ via eigendecomposition and evaluates the strictly positive-sum identity $1 - R^2(g) = S_{yy}^{-1}\bigl(\mathrm{RSS}_{\mathrm{OLS}} + \Delta\beta^\top(\tilde{X}^\top\tilde{X})\Delta\beta + \hat{\beta}_g^\top D_g^{-1}\hat{\beta}_g\bigr)$ with $\Delta\beta = \hat{\beta}_{\mathrm{OLS}} - \hat{\beta}_g$.
 
 ### 1.3 Cancellation-Free Block-Diagonal Schur Complement — Eq. `(1.3)`
 
 **Code anchors:** `@method:lm-eval-schur` (`lm/integrand.rs :: eval_schur`), `@method:lm-schur-psd-delta` (`lm/integrand.rs :: compute_dense_delta`).
 
-When all random terms share one grouping variable ($S$ groups, $k$ random columns per group), let $K = [X_F, Z_C, \mathbf{1}_N] \in \mathbb{R}^{N \times (p_f + 1)}$, $\tilde{D}_F^{-1} = \operatorname{diag}(D_F^{-1}, 0)$, and $B_s = X_{R,s}^\top X_{R,s} + D_R^{-1} \in \mathbb{R}^{k \times k}$. Eliminating the block-diagonal $B_R = \operatorname{blkdiag}(B_1,\dots,B_S)$ reduces the $(Sk + p_f + 1)$-dimensional system exactly to a $(p_f + 1) \times (p_f + 1)$ Schur complement $S_K$:
+When all random terms share one grouping variable ($S$ groups, $k$ random columns per group), let $K = [X_F, Z_C, \mathbf{1}_N] \in \mathbb{R}^{N \times (p_f + 1)}$, $\tilde{D}_F^{-1} = \mathrm{diag}(D_F^{-1}, 0)$, and $B_s = X_{R,s}^\top X_{R,s} + D_R^{-1} \in \mathbb{R}^{k \times k}$. Eliminating the block-diagonal $B_R = \mathrm{blkdiag}(B_1,\dots,B_S)$ reduces the $(Sk + p_f + 1)$ dimensional system exactly to a $(p_f + 1) \times (p_f + 1)$ Schur complement $S_K$:
 
-$$
+```math
 \ln|A(g)| = \sum_{s=1}^S \ln|B_s| + \ln|S_K| - \ln N,
 \qquad
 S_K = K^\top K + \tilde{D}_F^{-1} - \sum_{s=1}^S U_s^\top B_s^{-1} U_s.
-$$
+```
 
 Direct subtraction of $U_s^\top B_s^{-1} U_s$ loses precision as $u_R \to +\infty$ ($B_s \to X_{R,s}^\top X_{R,s}$). `SchurPsdCache` therefore pre-subtracts the exact $u_R = +\infty$ limit $M_s = (X_{R,s}^\top X_{R,s})^{-1}$ for every SPD cluster (spectrally zeroing exact kernel directions at tolerance `1e-13`) and adds back the **manifestly PSD difference**:
 
-$$
+```math
 \Delta_s(u)
 = M_s - \bigl(M_s^{-1} + D_R^{-1}\bigr)^{-1}
 = M_s D \bigl(C^2 + D M_s D\bigr)^{-1} D M_s,
@@ -142,7 +142,7 @@ c_i = \sigma(u_i)^{1/2},
 \quad
 d_i = \sigma(-u_i)^{1/2},
 \tag{1.3}
-$$
+```
 
 which stays strictly SPD and cancellation-free across the entire domain $u_i \in [-700, 700]$ (verified to `1.5e-13` relative error even at $u_R = +50$, i.e. $g_R \approx 5\times 10^{21}$). Contracting each `PatternCluster::Collapsed` over its $k(k+1)/2$ symmetrized tensors reduces per-evaluation complexity from $O((Sk + p_f)^3)$ to **$O\bigl(M(k^3 + k^2 p_f^2) + p_f^3\bigr)$** — **$O(1)$ in $S$** for balanced RM-ANOVA ($M = 1$).
 
@@ -152,34 +152,34 @@ which stays strictly SPD and cancellation-free across the entire domain $u_i \in
 
 **Code anchors:** `@method:lm-integrate-submodel` (`lm/integrate.rs :: integrate_submodel`), `@method:lm-laplace-mode` (`lm/integrate.rs :: find_mode_and_covariance`), `@method:lm-bf` (`lm/anova.rs :: lm_bf`), `@method:lm-anova-bf` (`lm/anova.rs :: anova_bf`), `@method:lm-anova-bf-wide` (`lm/anova.rs :: anova_bf_wide`).
 
-`integrate_submodel` dispatches strictly by $m$ (number of $g$-blocks):
+`integrate_submodel` dispatches strictly by $m$ (number of $g$ blocks):
 
 - **$m = 0$ (intercept-only null):** Returns exact `log_bf10 = 0.0`, `rel_error = 0.0`.
 - **$m = 1$ (1D deterministic quadrature) — Eq. `(2.1)`:** Scans 20 fixed anchor points in $[-40, 140]$ plus $u_{\mathrm{prior}} = 2\ln r$ and $u_{\mathrm{prior}} \pm 2$, refines every local peak by golden-section search (45 iters, tol `1e-10`), splits at the midpoint if two modes lie within `35` log-units (`quad_log_semi_inf_{lower,upper}`), and integrates in log-space via 45-point Euler–Maclaurin with embedded 23-point certificate / adaptive Gauss–Kronrod G7-K15 (`eps_rel = 1e-10`, `max_subdivisions = 200`):
 
-$$
+```math
 \ln\mathrm{BF}_{10} = \ln \int_{-\infty}^{\infty} \exp\bigl(\ln h(e^u) + \ln p(u \mid r)\bigr)\, du.
 \tag{2.1}
-$$
+```
 
 - **$m \ge 2$ Mode Finding & Laplace Approximation — Eq. `(2.2)`:** Multi-start seeds (`u_prior`, `0`, `±4`, `+10`) + two-pass coordinate-wise 1D scan over `[-20, -10, -4, -1, 0, 1, 4, 10, 20, 35]` (to escape bimodal valleys at small $r$), followed by damped Newton with central-difference Hessian (max 50 iters, $\|\nabla f\| < 10^{-6}$, step norm cap $5.0$, Armijo backtracking on $[-150, 150]^m$). Clamping eigenvalues of $-H(\hat{u})$ to $[10^{-2}, 10^{12}]$ gives $\Sigma = (-H)_{\mathrm{SPD}}^{-1} = L L^\top$ and:
 
-$$
+```math
 \ln\widehat{\mathrm{BF}}_{10}^{\mathrm{Laplace}} = f(\hat{u}) + \frac{m}{2}\ln(2\pi) + \frac{1}{2}\ln|\Sigma|
 \qquad (\text{returned when } \texttt{method = "laplace"},\ \texttt{rel\_error = NaN}).
 \tag{2.2}
-$$
+```
 
-- **$m \ge 2$ Parallel RQMC Multivariate Student-$t_5$ Importance Sampling (`method = "auto"`) — Eq. `(2.3)`:** Draws $R = 8$ independent parallel **Cranley–Patterson shifted Halton** replicates (`per_rep = max(max(iterations, 800) / 8, 100)`, default `10,000` total = `1,250`/rep) from the inflated heavy-tailed proposal $q(u) = t_5(\hat{u},\, 1.15^2 \Sigma)$:
+- **$m \ge 2$ Parallel RQMC Multivariate Student $t_5$ Importance Sampling (`method = "auto"`) — Eq. `(2.3)`:** Draws $R = 8$ independent parallel **Cranley–Patterson shifted Halton** replicates (`per_rep = max(max(iterations, 800) / 8, 100)`, default `10,000` total = `1,250`/rep) from the inflated heavy-tailed proposal $q(u) = t_5(\hat{u}, 1.15^2 \Sigma)$:
 
-$$
-\hat{\ell}_r = \operatorname{logsumexp}_{i=1}^{N_{\mathrm{rep}}}\bigl(f(u_{r,i}) - \ln q(u_{r,i})\bigr) - \ln N_{\mathrm{rep}},
+```math
+\hat{\ell}_r = \mathrm{logsumexp}_{i=1}^{N_{\mathrm{rep}}}\bigl(f(u_{r,i}) - \ln q(u_{r,i})\bigr) - \ln N_{\mathrm{rep}},
 \qquad
 \ln\widehat{\mathrm{BF}}_{10} = M + \ln\left(\frac{1}{R}\sum_{r=1}^R e^{\hat{\ell}_r - M}\right),
 \qquad
 \text{rel\_error} = \frac{\mathrm{SE}(e^{\hat{\ell}_r - M})}{\overline{e^{\hat{\ell}_r - M}}},
 \tag{2.3}
-$$
+```
 
 where $M = \max_r \hat{\ell}_r$. Because shifted Halton sequences achieve quasi-Monte Carlo convergence $O((\ln N)^m / N)$ rather than $O(N^{-1/2})$, 40,000 RQMC draws typically attain **10×–380× smaller error** than 50,000 crude Monte Carlo draws in `BayesFactor 0.9.12-4.8`.
 
@@ -193,14 +193,14 @@ where $M = \max_r \hat{\ell}_r$. Because shifted Halton sequences achieve quasi-
 
 `enumerate_models` forces all `nuisance_flags` terms into every model (including the null model at index 0, even for nuisance interactions such as `A:subject`) and prunes candidate subsets up to $2^{20}$ models so that whenever `enforce_marginality = true`, any non-nuisance interaction $t$ is admitted only if all strict lower-order non-nuisance marginals $t' \subsetneq t$ are present. For $p$ tested terms and a candidate model $M_m$ containing $k_m$ tested terms:
 
-$$
+```math
 P(M_m) \propto \begin{cases}
 1 & \text{Uniform}, \\
 \mathrm{B}(k_m + \alpha,\, p - k_m + \beta) & \text{Beta-Binomial}(\alpha, \beta), \\
 p_B^{k_m}(1 - p_B)^{p - k_m} & \text{Bernoulli}(p_B),
 \end{cases}
 \tag{3.1}
-$$
+```
 
 normalized directly over the enumerated valid model space (additional JASP priors — Wilson, Castillo, and per-term Custom — are applied in `jasp_bayes::compute_model_prior_weights`; see [`WORKFLOWS.md`](../../../../python/packages/jasp-bayes/docs/WORKFLOWS.md)). Relative to model 0 (null/nuisance), $\ln\mathrm{BF}_{m,0} = \ln\mathrm{BF}_{m,\mathrm{int}} - \ln\mathrm{BF}_{0,\mathrm{int}}$ with propagated error $e_m^{\mathrm{rel}} = \sqrt{e_m^2 + e_0^2}$ ($e_0^{\mathrm{rel}} = 0$).
 
@@ -209,15 +209,15 @@ normalized directly over the enumerated valid model space (additional JASP prior
 **Code anchor:** `@method:lm-effects-matched` (`lm/anova.rs :: compute_effects_matched_models`).
 
 Posterior model probabilities $P(M_m \mid y)$ and model-odds $\mathrm{BF}_{M_m}$ are computed strictly in log-space using `logsumexp` and cancellation-free leave-one-out complements (`log_complement_norm_prob`). For each non-nuisance effect $t$:
-- **All models:** partitions all candidate models into $I_t = \{m : t \in M_m\}$ vs. $E_t = \{m : t \notin M_m\}$.
+- **All models:** partitions all candidate models into $I_t = \lbrace m : t \in M_m\rbrace$ vs. $E_t = \lbrace m : t \notin M_m\rbrace$.
 - **Matched models (Sebastiaan Mathôt's rule):** restricts to models containing **no** strict higher-order non-nuisance interaction $h \supsetneq t$ and containing **all** strict lower-order non-nuisance marginals $l \subsetneq t$, then partitions into $I_t^{\mathrm{match}}$ vs. $E_t^{\mathrm{match}}$:
 
-$$
+```math
 \ln\mathrm{BF}_{\mathrm{incl}}(t)
-= \Bigl(\operatorname{logsumexp}_{m \in I_t}\ln P(M_m \mid y) - \operatorname{logsumexp}_{m \in E_t}\ln P(M_m \mid y)\Bigr)
-- \Bigl(\operatorname{logsumexp}_{m \in I_t}\ln P(M_m) - \operatorname{logsumexp}_{m \in E_t}\ln P(M_m)\Bigr).
+= \Bigl(\mathrm{logsumexp}_{m \in I_t}\ln P(M_m \mid y) - \mathrm{logsumexp}_{m \in E_t}\ln P(M_m \mid y)\Bigr)
+- \Bigl(\mathrm{logsumexp}_{m \in I_t}\ln P(M_m) - \mathrm{logsumexp}_{m \in E_t}\ln P(M_m)\Bigr).
 \tag{3.2}
-$$
+```
 
 ### 3.3 Post-Hoc Multiplicity Correction — Eq. `(3.3)`
 
@@ -225,14 +225,14 @@ $$
 
 For a factor with $K$ levels, evaluates two-sided JZS `independent_ttest_bf` (or `paired_ttest_bf`) across all $\binom{K}{2}$ level pairs in parallel (default Cauchy $r = \sqrt{2}/2$), applying Westfall, Johnson, & Utts (1997) multiplicity control when `null_control = true`:
 
-$$
+```math
 P(H_0) = 0.5^{2/K},
 \qquad
 \mathrm{Prior\ Odds} = \frac{1 - P(H_0)}{P(H_0)},
 \qquad
 \mathrm{Posterior\ Odds} = \exp\bigl(\ln(\mathrm{Prior\ Odds}) + \ln\mathrm{BF}_{10, U}\bigr).
 \tag{3.3}
-$$
+```
 
 ---
 
@@ -244,7 +244,7 @@ $$
 
 Used when random-effect individual level estimates are requested or crossed random factors are present (`per_chain = max(iterations / n_chains, 50)`, burn-in `max(per_chain / 10, 20)`, parallel chains via Rayon). Each iteration cycles through the exact conjugate full conditionals:
 
-$$
+```math
 \begin{aligned}
 \beta \mid \sigma^2, g, y &\sim \mathcal{N}\!\bigl(A(g)^{-1}\tilde{X}^\top\tilde{y},\; \sigma^2 A(g)^{-1}\bigr), &
 \mu \mid \beta, \sigma^2, y &\sim \mathcal{N}\!\bigl(\bar{y} - \bar{x}^\top\beta,\; \sigma^2 / N\bigr), \\
@@ -252,34 +252,34 @@ $$
 g_i \mid \beta_i, \sigma^2 &\sim \mathrm{Inv\text{-}Gamma}\!\left(\frac{p_i+1}{2},\; \frac{\|\beta_i\|^2/\sigma^2 + r_i^2}{2}\right),
 \end{aligned}
 \tag{4.1}
-$$
+```
 
 sampling inverse-Gamma safely as `rate / Gamma(shape, 1.0)` clamped to $[10^{-300}, 10^{300}]$ so tiny-scale responses ($\mathrm{SD} \sim 10^{-8}$) never collapse. Draws are un-whitened ($\beta_c = T_c \gamma_c$) and projected to full factor levels via $U_{\mathrm{term}}\beta_{\mathrm{term}}$.
 
-### 4.2 Exact $O(1)$-in-$N$ Collapsed Posterior Sampler — Eq. `(4.2)`
+### 4.2 Exact $O(1)$ in $N$ Collapsed Posterior Sampler — Eq. `(4.2)`
 
 **Code anchor:** `@method:lm-collapsed-posterior` (`lm/gibbs.rs :: sample_posterior_streaming`).
 
-For pure fixed/continuous models and all streaming/wide RM-ANOVA models, `jaspBayesCore` marginalizes $(\mu, \beta, b_{\mathrm{subj}}, \sigma^2)$ analytically and runs a **Hybrid Metropolis–Hastings** chain strictly in the low-dimensional $u = \ln g \in \mathbb{R}^m$ space (burn-in `max(per_chain / 4, 100)`), alternating a Laplace-centered Student-$t_5$ independence move ($1.15 L_{\mathrm{cov}}$) and a symmetric Gaussian random walk ($\frac{2.38}{\sqrt{m}} L_{\mathrm{cov}}$). Given each accepted $u$, exact conditional draws are taken directly from the reduced Schur system $(S_K, d_K)$:
+For pure fixed/continuous models and all streaming/wide RM-ANOVA models, `jaspBayesCore` marginalizes $(\mu, \beta, b_{\mathrm{subj}}, \sigma^2)$ analytically and runs a **Hybrid Metropolis–Hastings** chain strictly in the low-dimensional $u = \ln g \in \mathbb{R}^m$ space (burn-in `max(per_chain / 4, 100)`), alternating a Laplace-centered Student $t_5$ independence move ($1.15 L_{\mathrm{cov}}$) and a symmetric Gaussian random walk ($\frac{2.38}{\sqrt{m}} L_{\mathrm{cov}}$). Given each accepted $u$, exact conditional draws are taken directly from the reduced Schur system $(S_K, d_K)$:
 
-$$
+```math
 \sigma^2 \mid g, y \sim \mathrm{Inv\text{-}Gamma}\!\left(\frac{N - 1}{2},\; \frac{S_{yy}(1 - R^2(g))}{2}\right),
 \qquad
 \theta_K = \begin{bmatrix}\beta_F \\ \gamma_C \\ \mu - \bar{y}\end{bmatrix} \Big|\, \sigma^2, g, y
 \sim \mathcal{N}\!\bigl(\sqrt{S_{yy}}\, S_K^{-1} d_K,\; \sigma^2 S_K^{-1}\bigr).
 \tag{4.2}
-$$
+```
 
 ### 4.3 Exact $O(1)$ Gelman Bayesian $R^2$ via Cochran's Theorem — Eq. `(4.3)`
 
 **Code anchor:** `@method:lm-cochran-r2` (`lm/gibbs.rs :: draw_cochran_3`).
 
-In RM-ANOVA, the full fitted vector $f = K\theta_K + X_R b$ includes all $S$ subject random intercepts and slopes, where $b_s \mid \theta_K, \sigma^2, g, y \stackrel{\text{ind}}{\sim} \mathcal{N}(\hat{b}_s, \sigma^2 B_s^{-1})$. Rather than drawing $S \cdot k$ subject random effects, `draw_schur_conditional` simultaneously diagonalizes $(B_0^{-1}, X_{R,0}^\top X_{R,0})$ for each `Collapsed` cluster ($n_c$ subjects): $T^\top T$ yields $B_0^{-1}$ and $T^\top (X_{R,0}^\top X_{R,0}) T = \operatorname{diag}(\lambda_1,\dots,\lambda_k)$. For each eigenmode $j$, the random contribution to $(f^\top f,\, f^\top \mathbf{1}_N,\, f^\top \tilde{y})$ depends solely on the 3-vector $\Phi^{(j)\top} z$ and $\|z\|^2$ for $z \sim \mathcal{N}(0, I_{n_c})$, whose $3 \times 3$ Gram matrix $P^{(j)} = \Phi^{(j)\top}\Phi^{(j)}$ is contracted directly from `(sym_rr, sym_ur, sym_uu)`. By **Cochran's orthogonal-projection theorem**, `draw_cochran_3` draws $r \le \min(3, n_c)$ normals in the range of $P^{(j)}$ plus an independent residual $w_{\mathrm{rem}} \sim \chi^2_{n_c - r}$, yielding the exact Gelman Bayesian $R^2$:
+In RM-ANOVA, the full fitted vector $f = K\theta_K + X_R b$ includes all $S$ subject random intercepts and slopes, where $b_s \mid \theta_K, \sigma^2, g, y \stackrel{\text{ind}}{\sim} \mathcal{N}(\hat{b}_s, \sigma^2 B_s^{-1})$. Rather than drawing $S \cdot k$ subject random effects, `draw_schur_conditional` simultaneously diagonalizes $(B_0^{-1}, X_{R,0}^\top X_{R,0})$ for each `Collapsed` cluster ($n_c$ subjects): $T^\top T$ yields $B_0^{-1}$ and $T^\top (X_{R,0}^\top X_{R,0}) T = \mathrm{diag}(\lambda_1,\dots,\lambda_k)$. For each eigenmode $j$, the random contribution to $(f^\top f, f^\top \mathbf{1}_N, f^\top \tilde{y})$ depends solely on the 3-vector $\Phi^{(j)\top} z$ and $\|z\|^2$ for $z \sim \mathcal{N}(0, I_{n_c})$, whose $3 \times 3$ Gram matrix $P^{(j)} = \Phi^{(j)\top}\Phi^{(j)}$ is contracted directly from `(sym_rr, sym_ur, sym_uu)`. By **Cochran's orthogonal-projection theorem**, `draw_cochran_3` draws $r \le \min(3, n_c)$ normals in the range of $P^{(j)}$ plus an independent residual $w_{\mathrm{rem}} \sim \chi^2_{n_c - r}$, yielding the exact Gelman Bayesian $R^2$:
 
-$$
+```math
 R^2 = \frac{\mathrm{Var}(f)}{\mathrm{Var}(f) + \mathrm{Var}(\tilde{y} - f)}
 \tag{4.3}
-$$
+```
 
 in **$O(1)$ time and memory** for any number of subjects $S$ (verified on $S = 1{,}000{,}000$ subjects in Rust tests and against dense Gibbs below).
 
@@ -321,7 +321,7 @@ Reproduced directly by running `python3 docs/methods/verify/verify_03_anova_lm.p
 | Eq. | Benchmark Case | Oracle (`mpmath` / Exact GL) | `jaspBayesCore` | Abs. Error | `BayesFactor 0.9.12-4.8` |
 |---|---|---:|---:|---:|---:|
 | `(0.1)` | Helmert $Q_5$ orthonormality & sum-to-0 | `0.00000000` | `0.00000000` | `1.50e-36` | — |
-| `(0.1)` | 2-group ANOVA ($r=0.5$) == JZS $t$-test ($r=\sqrt{2}/2$) | `0.66021879` | `0.66021879` | `2.22e-16` | — |
+| `(0.1)` | 2-group ANOVA ($r=0.5$) == JZS $t$ test ($r=\sqrt{2}/2$) | `0.66021879` | `0.66021879` | `2.22e-16` | — |
 | `(1.2)` | Pointwise $\ln\text{target}$ 1-way (`eigen-1d`, $u=0.5$) | `3.02969830` | `3.02969830` | `7.11e-15` | — |
 | `(1.2)` | Pointwise $\ln\text{target}$ 3×2 (`dense`, $u=(0.3,-0.7,-1.2)$) | `-2.18600586` | `-2.18600586` | `4.88e-15` | — |
 | `(0.2)` | Pointwise ANCOVA merged Zellner ($u=(0.4,-0.5)$) | `-4.27324468` | `-4.27324468` | `2.66e-15` | — |
@@ -345,10 +345,10 @@ Reproduced directly by running `python3 docs/methods/verify/verify_03_anova_lm.p
 
 ## 7. Known Differences vs. `BayesFactor 0.9.12-4.8` & `jaspAnova`
 
-1. **8-replicate shifted-Halton RQMC vs. crude Monte Carlo:** On multi-dimensional integrals ($m \ge 2$), `BayesFactor 0.9.12-4.8` uses crude Monte Carlo importance sampling whose error decays as $O(N^{-1/2})$ (e.g., `2.56e-2` error on 3×2 factorial even at 50,000 draws). `jaspBayesCore` uses 8-replicate Cranley–Patterson shifted Halton RQMC with Student-$t_5$ proposals, achieving `6.73e-5` error at 40,000 draws (**380× more accurate** on the 3×2 benchmark).
-2. **Exact $O(1)$-in-$S$ streaming wide RM-ANOVA & Schur collapse:** `BayesFactor::anovaBF` melts repeated-measures data into long format and forms dense $O((Sk)^3)$ matrices. `jaspBayesCore` (`build_from_wide` + `eval_schur` + `SchurPsdCache`) collapses balanced subjects into a single pattern cluster ($M = 1$), running in $O(1)$ memory and $O(1)$ per-evaluation time in $S$ without approximation.
+1. **8-replicate shifted-Halton RQMC vs. crude Monte Carlo:** On multi-dimensional integrals ($m \ge 2$), `BayesFactor 0.9.12-4.8` uses crude Monte Carlo importance sampling whose error decays as $O(N^{-1/2})$ (e.g., `2.56e-2` error on 3×2 factorial even at 50,000 draws). `jaspBayesCore` uses 8-replicate Cranley–Patterson shifted Halton RQMC with Student $t_5$ proposals, achieving `6.73e-5` error at 40,000 draws (**380× more accurate** on the 3×2 benchmark).
+2. **Exact $O(1)$ in $S$ streaming wide RM-ANOVA & Schur collapse:** `BayesFactor::anovaBF` melts repeated-measures data into long format and forms dense $O((Sk)^3)$ matrices. `jaspBayesCore` (`build_from_wide` + `eval_schur` + `SchurPsdCache`) collapses balanced subjects into a single pattern cluster ($M = 1$), running in $O(1)$ memory and $O(1)$ per-evaluation time in $S$ without approximation.
 3. **Exact $O(1)$ collapsed posterior sampling & Cochran Gelman $R^2$:** Rather than dense Gibbs over $S$ subject parameters, `sample_posterior_streaming` integrates out all subject intercepts and slopes analytically and recovers exact Gelman $R^2$ via Cochran's orthogonal-projection theorem (`draw_cochran_3`).
-4. **Deterministic normalized Helmert contrasts:** Replaces numerical eigendecomposition of $I_a - \frac{1}{a}\mathbf{1}_a\mathbf{1}_a^\top$ with closed-form Eq. `(0.1)` (mathematically identical under isotropic $g$-priors, zero BLAS sign ambiguity).
+4. **Deterministic normalized Helmert contrasts:** Replaces numerical eigendecomposition of $I_a - \frac{1}{a}\mathbf{1}_a\mathbf{1}_a^\top$ with closed-form Eq. `(0.1)` (mathematically identical under isotropic $g$ priors, zero BLAS sign ambiguity).
 5. **Cancellation-free extreme-fit & log-space BMA:** Positive-sum $1 - R^2(g)$ evaluation (Eq. `(1.2)`), PSD Schur $\Delta_s(u)$ (Eq. `(1.3)`), `1e-300` Gamma variance clamping (avoiding $10^{-12}$ collapse on tiny-scale data), and log-space `BF_M` / `BF_incl` eliminate numerical blow-ups present in linear-scale R arithmetic.
 
 ---

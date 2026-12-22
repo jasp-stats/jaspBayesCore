@@ -51,6 +51,59 @@ def collect_doc_refs() -> dict[str, list[tuple[pathlib.Path, int]]]:
     return refs
 
 
+def lint_github_math(md_files: list[pathlib.Path]) -> int:
+    """Enforce GitHub Flavored Markdown + MathJax safety rules on all Methods docs."""
+    errors = 0
+    fence_re = re.compile(r"^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*$", re.MULTILINE | re.DOTALL)
+    inline_code_re = re.compile(r"`[^`\n]+`")
+    inline_math_re = re.compile(r"(?<!\\)\$(?!\s)([^\$\n]+?)(?<!\s)\$")
+    # Hyphen directly attached to an opening or closing math delimiter (e.g. noncentral-$t$, $g$-prior)
+    hyphen_open_re = re.compile(r"[A-Za-z0-9)-\]]-\$")
+    hyphen_close_re = re.compile(r"(?<!\\)\$(?!\s)[^\$\n]+?(?<!\s)\$-[A-Za-z]")
+
+    for md_file in md_files:
+        raw = md_file.read_text(encoding="utf-8")
+        rel = md_file.name
+        if re.search(r"\\operatorname\b", raw):
+            print(f"ERROR: banned GitHub MathJax macro \\operatorname in {rel} (use \\mathrm{{...}})", file=sys.stderr)
+            errors += 1
+
+        stripped = inline_code_re.sub("", fence_re.sub("", raw))
+        if "$$" in stripped:
+            print(f"ERROR: raw $$ display math in {rel} (use fenced ```math blocks for GitHub safety)", file=sys.stderr)
+            errors += 1
+
+        for ln_no, line in enumerate(stripped.splitlines(), 1):
+            if hyphen_open_re.search(line) or hyphen_close_re.search(line):
+                print(f"ERROR: hyphen attached to inline $ in {rel}:{ln_no} -> {line.strip()[:100]}", file=sys.stderr)
+                errors += 1
+            is_table = line.strip().startswith("|")
+            for m in inline_math_re.finditer(line):
+                body = m.group(1)
+                if re.search(r"\\[!,:;\{\}]|\\\\|\*", body):
+                    print(
+                        f"ERROR: GFM-unsafe escape/asterisk in inline math at {rel}:{ln_no} -> ${body}$",
+                        file=sys.stderr,
+                    )
+                    errors += 1
+                if is_table and re.search(r"(?<!\\)\|", body):
+                    print(f"ERROR: raw '|' in table inline math at {rel}:{ln_no} (use \\mid)", file=sys.stderr)
+                    errors += 1
+    return errors
+
+
+def discover_all_method_docs() -> list[pathlib.Path]:
+    docs = list(sorted(DOCS_DIR.glob("*.md")))
+    workspace = ROOT.parents[1] if ROOT.parent.name == "tmp" else ROOT.parent
+    wf = workspace / "python" / "packages" / "jasp-bayes" / "docs" / "WORKFLOWS.md"
+    if wf.exists():
+        docs.append(wf)
+    mods = workspace / "python" / "modules"
+    if mods.exists():
+        docs.extend(sorted(mods.glob("jasp-*/docs/methods/*.md")))
+    return docs
+
+
 def main() -> int:
     code_tags = collect_code_tags()
     doc_refs = collect_doc_refs()
@@ -78,10 +131,13 @@ def main() -> int:
         src_f, src_ln, fn_name = code_tags[tag][0]
         print(f"  NOTE unreferenced @method:{tag} at {src_f}:{src_ln} ({fn_name})")
 
+    all_docs = discover_all_method_docs()
+    errors += lint_github_math(all_docs)
+
     if errors:
-        print(f"\nFAILED: {errors} @method tag error(s).", file=sys.stderr)
+        print(f"\nFAILED: {errors} @method / GitHub MathJax error(s).", file=sys.stderr)
         return 1
-    print(f"\nPASSED: {len(doc_refs)} @method reference(s) verified against Rust source.")
+    print(f"\nPASSED: {len(doc_refs)} @method reference(s) and {len(all_docs)} GitHub MathJax doc(s) verified.")
     return 0
 
 

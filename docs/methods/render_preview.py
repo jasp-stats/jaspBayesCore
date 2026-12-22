@@ -201,15 +201,18 @@ def markdown_to_html(
             i += 1
             continue
 
-        # Fenced code block placeholder
+        # Fenced code block placeholder (rendering ```math via KaTeX display block)
         fm = re.fullmatch(r"\x00FENCE(\d+)\x00", stripped)
         if fm:
             raw_fence = fence_store[int(fm.group(1))]
             m_f = FENCE_RE.match(raw_fence)
             lang = m_f.group(1).strip() if m_f else ""
             body = m_f.group(2) if m_f else raw_fence
-            cls = f' class="language-{html.escape(lang, quote=True)}"' if lang else ""
-            parts.append(f"<pre><code{cls}>{html.escape(body)}</code></pre>")
+            if lang.lower() == "math":
+                parts.append(f'<div class="math-block">$$\n{html.escape(body.strip(), quote=False)}\n$$</div>')
+            else:
+                cls = f' class="language-{html.escape(lang, quote=True)}"' if lang else ""
+                parts.append(f"<pre><code{cls}>{html.escape(body)}</code></pre>")
             i += 1
             continue
 
