@@ -41,9 +41,9 @@ pub mod regression;
 pub mod ttest;
 
 pub use bma::{
-    compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs, select_bma_model_indices,
-    weighted_empirical_kde, weighted_empirical_quantiles, InclusionBfResult,
-    ModelPosteriorsResult, SelectedBmaModels,
+    compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs,
+    matched_inclusion_bfs_with_priors, select_bma_model_indices, weighted_empirical_kde,
+    weighted_empirical_quantiles, InclusionBfResult, ModelPosteriorsResult, SelectedBmaModels,
 };
 pub use correlation::{
     kendall_bf, kendall_bf_from_stat, kendall_robustness_curve, kendall_sequential_at,

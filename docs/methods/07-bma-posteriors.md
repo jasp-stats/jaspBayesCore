@@ -197,7 +197,7 @@ P_{\mathrm{excl}}^{\mathrm{match}}(j) &= \exp_{\mathrm{safe}}\bigl(\tilde{\ell}_
 
 with the same non-finite edge guards as Eq. `(2.2)`.
 
-**Zero-pair fallback ($\mathcal{P}_j = \emptyset$):** If no matched pair exists for term $j \ge 1$ (e.g., an isolated or forced term in a truncated model list), `matched_inclusion_bfs` populates `p_incl_prior`, `p_excl_prior`, `p_incl`, and `p_excl` with the all-models `safe_exp(logsumexp(...))` sums across all $M$ rows and sets `bf_incl[j] = 1.0`, `log_bf_incl[j] = 0.0`.
+**Zero-pair fallback ($\mathcal{P}_j = \emptyset$):** If no matched pair exists for term $j \ge 1$ (e.g., an isolated, forced, or MC³-saturated term), `matched_inclusion_bfs_with_priors` (called by `matched_inclusion_bfs` with `exact_prior_incl = None`) normalizes the all-models prior and posterior sums across all $M$ rows via `logaddexp` so $P_{\mathrm{incl}}^{\mathrm{prior}} + P_{\mathrm{excl}}^{\mathrm{prior}} = 1$ and $P_{\mathrm{incl}} + P_{\mathrm{excl}} = 1$ always hold. If both included and excluded rows exist, it evaluates the all-models log-odds ratio Eq. `(2.2)`. If only one side appears in $W$: (a) when full-space `exact_prior_incl[j]` $\in (0, 1)$ is provided (MCMC mode), it restores $P_{\mathrm{incl}}^{\mathrm{prior}} = p_j^{\mathrm{exact}}$ and emits $\ln \mathrm{BF}_{\mathrm{incl}} = +\infty$ (all included) or $-\infty$ (all excluded); (b) in an unnormalized truncated subset ($\ell_{\mathrm{tot}}^{\mathrm{pr}} < -10^{-6}$) without `exact_prior_incl`, it emits `NaN` rather than silently reporting zero evidence; and (c) in a complete normalized space (structurally forced term), it sets `bf_incl[j] = 1.0`, `log_bf_incl[j] = 0.0`.
 
 ---
 

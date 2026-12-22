@@ -966,6 +966,7 @@ pub fn bas_lm(
     null_predictors.sort_unstable();
 
     let exact = p_free <= config.exact_max_p;
+    let mut mcmc_null_meta: Option<(f64, f64, f64)> = None;
     let (evaluated, mcmc_info): (Vec<EvaluatedModel>, Option<McmcBmaInfo>) = if exact {
         let masks = space.enumerate_valid_masks();
         let evals = masks
@@ -1076,6 +1077,12 @@ pub fn bas_lm(
             .collect::<Result<Vec<_>>>()?;
         let visits: Vec<usize> = pairs.into_iter().map(|(_, cnt)| cnt).collect();
         let prior_summary = space.exact_prior_summary(&config.model_prior);
+        let null_prior_prob = if null_eval.log_prior_raw.is_finite() && prior_summary.log_z.is_finite() {
+            (null_eval.log_prior_raw - prior_summary.log_z).min(0.0).exp()
+        } else {
+            0.0
+        };
+        mcmc_null_meta = Some((null_log_marg, null_prior_prob, null_eval.fit_stat));
         (
             evals,
             Some(McmcBmaInfo {
@@ -1095,11 +1102,22 @@ pub fn bas_lm(
         mcmc_info,
     );
 
+    let (null_log_marg, null_prior_prob, null_fit_stat) = if let Some(meta) = mcmc_null_meta {
+        meta
+    } else if let Some(m0) = models.iter().find(|m| m.predictors == null_predictors) {
+        (m0.log_marg, m0.prior_prob, m0.fit_stat)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
     Ok(BasLinearResult {
         n: suff.n,
         n_predictors: p,
         n_models_evaluated,
         exact,
+        null_log_marg,
+        null_prior_prob,
+        null_fit_stat,
         models,
         coefficients,
     })

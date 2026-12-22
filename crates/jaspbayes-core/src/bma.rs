@@ -294,6 +294,27 @@ pub fn matched_inclusion_bfs(
     log_post_probs: &[f64],
     log_prior_probs: &[f64],
 ) -> Result<InclusionBfResult> {
+    matched_inclusion_bfs_with_priors(
+        which_flat,
+        n_models,
+        p,
+        log_post_probs,
+        log_prior_probs,
+        None,
+    )
+}
+
+/// Matched-models inclusion Bayes factors strictly in log-space with optional full-space
+/// marginal prior inclusion probabilities (`exact_prior_incl`, length `p`) for MCMC/truncated
+/// model spaces where a non-forced predictor may have zero visited Hamming-1 matched pairs.
+pub fn matched_inclusion_bfs_with_priors(
+    which_flat: &[u8],
+    n_models: usize,
+    p: usize,
+    log_post_probs: &[f64],
+    log_prior_probs: &[f64],
+    exact_prior_incl: Option<&[f64]>,
+) -> Result<InclusionBfResult> {
     if which_flat.len() != n_models * p
         || log_post_probs.len() != n_models
         || log_prior_probs.len() != n_models
@@ -301,6 +322,13 @@ pub fn matched_inclusion_bfs(
         return Err(BfError::InvalidInput(
             "Shape mismatch in matched_inclusion_bfs inputs".into(),
         ));
+    }
+    if let Some(ep) = exact_prior_incl {
+        if ep.len() != p {
+            return Err(BfError::InvalidInput(
+                "exact_prior_incl length must match predictor count p".into(),
+            ));
+        }
     }
 
     let mut p_in_pr = vec![0.0; p];
@@ -360,12 +388,64 @@ pub fn matched_inclusion_bfs(
                     po_ex_all.push(log_post_probs[i]);
                 }
             }
-            p_in_pr[j] = safe_exp(logsumexp(&pr_in_all));
-            p_ex_pr[j] = safe_exp(logsumexp(&pr_ex_all));
-            p_in_po[j] = safe_exp(logsumexp(&po_in_all));
-            p_ex_po[j] = safe_exp(logsumexp(&po_ex_all));
-            bf_incl[j] = 1.0;
-            log_bf_incl[j] = 0.0;
+            let lpr_in = logsumexp(&pr_in_all);
+            let lpr_ex = logsumexp(&pr_ex_all);
+            let lpo_in = logsumexp(&po_in_all);
+            let lpo_ex = logsumexp(&po_ex_all);
+
+            let lpr_tot = logaddexp(lpr_in, lpr_ex);
+            let lpo_tot = logaddexp(lpo_in, lpo_ex);
+            p_in_pr[j] = if lpr_tot.is_finite() { safe_exp(lpr_in - lpr_tot) } else { 0.0 };
+            p_ex_pr[j] = if lpr_tot.is_finite() { safe_exp(lpr_ex - lpr_tot) } else { 0.0 };
+            p_in_po[j] = if lpo_tot.is_finite() { safe_exp(lpo_in - lpo_tot) } else { 0.0 };
+            p_ex_po[j] = if lpo_tot.is_finite() { safe_exp(lpo_ex - lpo_tot) } else { 0.0 };
+
+            if !lpr_in.is_finite() || !lpr_ex.is_finite() {
+                // Only one side (all included or all excluded) appeared in `which_flat`.
+                // When full-space marginal priors `exact_prior_incl` are supplied (e.g. MCMC),
+                // non-forced predictors (`0 < pr < 1`) retain their exact prior odds and emit
+                // `+inf` / `0.0` (never silently clamping to zero evidence `BF_incl = 1.0`).
+                if let Some(exact_pr) = exact_prior_incl.and_then(|s| s.get(j)).copied() {
+                    if exact_pr.is_finite() && exact_pr > 0.0 && exact_pr < 1.0 {
+                        p_in_pr[j] = exact_pr;
+                        p_ex_pr[j] = 1.0 - exact_pr;
+                        if lpo_in.is_finite() && !lpo_ex.is_finite() {
+                            p_in_po[j] = 1.0;
+                            p_ex_po[j] = 0.0;
+                            log_bf_incl[j] = f64::INFINITY;
+                            bf_incl[j] = f64::INFINITY;
+                        } else if !lpo_in.is_finite() && lpo_ex.is_finite() {
+                            p_in_po[j] = 0.0;
+                            p_ex_po[j] = 1.0;
+                            log_bf_incl[j] = f64::NEG_INFINITY;
+                            bf_incl[j] = 0.0;
+                        } else {
+                            log_bf_incl[j] = 0.0;
+                            bf_incl[j] = 1.0;
+                        }
+                        continue;
+                    }
+                }
+                // In an unnormalized truncated/MCMC subset (`sum(prior) < 1`) without exact
+                // full-space priors, do not silently report zero evidence (`BF_incl = 1.0`).
+                if lpr_tot.is_finite() && lpr_tot < -1e-6 {
+                    log_bf_incl[j] = f64::NAN;
+                    bf_incl[j] = f64::NAN;
+                } else {
+                    log_bf_incl[j] = 0.0;
+                    bf_incl[j] = 1.0;
+                }
+            } else if !lpo_in.is_finite() {
+                log_bf_incl[j] = f64::NEG_INFINITY;
+                bf_incl[j] = 0.0;
+            } else if !lpo_ex.is_finite() {
+                log_bf_incl[j] = f64::INFINITY;
+                bf_incl[j] = f64::INFINITY;
+            } else {
+                let lbf = (lpo_in - lpo_ex) - (lpr_in - lpr_ex);
+                log_bf_incl[j] = lbf;
+                bf_incl[j] = safe_exp(lbf);
+            }
             continue;
         }
 
@@ -757,6 +837,48 @@ mod tests {
         assert!((res.p_incl_prior[1] - 0.5).abs() < 1e-12);
         assert!((res.p_incl[1] - 0.9).abs() < 1e-12);
         assert!((res.bf_incl[1] - 9.0).abs() < 1e-11);
+    }
+
+    #[test]
+    fn matched_inclusion_bfs_mcmc_empty_pair_no_silent_bf_one() {
+        // Reproduces blin_collinear_hyperg_mcmc: 2 visited models {x_a, x_b, x_c} and {x_a, x_c}
+        // out of 8 uniform models (each prior = 0.125). x_a (col 1) and x_c (col 3) appear in
+        // every visited model (0 Hamming-1 pairs); x_b (col 2) has 1 matched pair.
+        let which = [1u8, 1, 1, 1, 1, 1, 0, 1];
+        let lp_pr = [0.125_f64.ln(), 0.125_f64.ln()];
+        let lp_po = [0.9455_f64.ln(), 0.0545_f64.ln()];
+
+        // 1. With full-space exact_prior_incl (MCMC mode): P(incl)+P(excl)=1.0, BF_incl=+inf (!=1.0)
+        let exact_pr = [1.0, 0.5, 0.5, 0.5];
+        let res = matched_inclusion_bfs_with_priors(
+            &which,
+            2,
+            4,
+            &lp_po,
+            &lp_pr,
+            Some(&exact_pr),
+        )
+        .unwrap();
+        for &j in &[1usize, 3usize] {
+            assert!((res.p_incl_prior[j] - 0.5).abs() < 1e-12);
+            assert!((res.p_excl_prior[j] - 0.5).abs() < 1e-12);
+            assert!((res.p_incl_prior[j] + res.p_excl_prior[j] - 1.0).abs() < 1e-12);
+            assert!((res.p_incl[j] - 1.0).abs() < 1e-12);
+            assert!((res.p_excl[j] - 0.0).abs() < 1e-12);
+            assert!(res.bf_incl[j].is_infinite() && res.bf_incl[j].is_sign_positive());
+            assert!(res.log_bf_incl[j].is_infinite() && res.log_bf_incl[j].is_sign_positive());
+        }
+        assert!((res.p_incl_prior[2] - 0.5).abs() < 1e-12);
+        assert!((res.bf_incl[2] - (0.9455 / 0.0545)).abs() < 1e-9);
+
+        // 2. Without exact_prior_incl on unnormalized truncated subset: still normalizes priors to sum to 1
+        // and emits NaN instead of silently reporting zero evidence BF_incl = 1.0.
+        let res_no_pr = matched_inclusion_bfs(&which, 2, 4, &lp_po, &lp_pr).unwrap();
+        for &j in &[1usize, 3usize] {
+            assert!((res_no_pr.p_incl_prior[j] + res_no_pr.p_excl_prior[j] - 1.0).abs() < 1e-12);
+            assert!(res_no_pr.bf_incl[j].is_nan());
+            assert!(res_no_pr.log_bf_incl[j].is_nan());
+        }
     }
 
     #[test]

@@ -372,6 +372,12 @@ pub struct BasLinearResult {
     pub n_predictors: usize,
     pub n_models_evaluated: usize,
     pub exact: bool,
+    /// Log marginal likelihood of the true null model (intercept + `include_always`).
+    pub null_log_marg: f64,
+    /// Full-space prior probability `P(M_0)` of the true null model.
+    pub null_prior_prob: f64,
+    /// Goodness-of-fit statistic (`R^2`) of the true null model (`0.0` for intercept-only).
+    pub null_fit_stat: f64,
     pub models: Vec<BasModelRow>,
     pub coefficients: Vec<BasCoeffSummary>,
 }
@@ -383,6 +389,12 @@ pub struct BasLogisticResult {
     pub n_predictors: usize,
     pub n_models_evaluated: usize,
     pub exact: bool,
+    /// Log marginal likelihood of the true null model (intercept + `include_always`).
+    pub null_log_marg: f64,
+    /// Full-space prior probability `P(M_0)` of the true null model.
+    pub null_prior_prob: f64,
+    /// Deviance of the true null model.
+    pub null_fit_stat: f64,
     pub models: Vec<BasModelRow>,
     pub coefficients: Vec<BasCoeffSummary>,
 }

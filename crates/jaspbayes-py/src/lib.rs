@@ -1231,6 +1231,9 @@ fn py_bas_lm<'py>(
     out.set_item("n_predictors", res.n_predictors)?;
     out.set_item("n_models_evaluated", res.n_models_evaluated)?;
     out.set_item("exact", res.exact)?;
+    out.set_item("null_log_marg", res.null_log_marg)?;
+    out.set_item("null_prior_prob", res.null_prior_prob)?;
+    out.set_item("null_fit_stat", res.null_fit_stat)?;
     out.set_item("models", bas_models_to_py(py, &res.models)?)?;
     out.set_item("coefficients", bas_coeffs_to_py(py, &res.coefficients)?)?;
     Ok(out)
@@ -1330,6 +1333,9 @@ fn py_bas_glm_logistic<'py>(
     out.set_item("n_predictors", res.n_predictors)?;
     out.set_item("n_models_evaluated", res.n_models_evaluated)?;
     out.set_item("exact", res.exact)?;
+    out.set_item("null_log_marg", res.null_log_marg)?;
+    out.set_item("null_prior_prob", res.null_prior_prob)?;
+    out.set_item("null_fit_stat", res.null_fit_stat)?;
     out.set_item("models", bas_models_to_py(py, &res.models)?)?;
     out.set_item("coefficients", bas_coeffs_to_py(py, &res.coefficients)?)?;
     Ok(out)
@@ -2326,6 +2332,7 @@ fn py_inclusion_bfs<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (which_flat, n_models, p, log_post_probs, log_prior_probs, exact_prior_incl=None))]
 fn py_matched_inclusion_bfs<'py>(
     py: Python<'py>,
     which_flat: Vec<u8>,
@@ -2333,9 +2340,17 @@ fn py_matched_inclusion_bfs<'py>(
     p: usize,
     log_post_probs: Vec<f64>,
     log_prior_probs: Vec<f64>,
+    exact_prior_incl: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let res = matched_inclusion_bfs(&which_flat, n_models, p, &log_post_probs, &log_prior_probs)
-        .map_err(to_py_err)?;
+    let res = matched_inclusion_bfs_with_priors(
+        &which_flat,
+        n_models,
+        p,
+        &log_post_probs,
+        &log_prior_probs,
+        exact_prior_incl.as_deref(),
+    )
+    .map_err(to_py_err)?;
     inclusion_result_to_py(py, res)
 }
 
