@@ -23,6 +23,9 @@ use rand::SeedableRng as RandSeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Binomial, Distribution};
 use rayon::prelude::*;
+// Note: Rust's `f64::erf`/`f64::erfc` are still unstable (`float_erf`). Using pure-Rust `libm`
+// avoids a ~1e-10 accuracy gap in `statrs 0.18`'s `erf_impl` on [0.5, 2.25] and can be switched
+// directly to `std` once `f64::{erf, erfc}` stabilize.
 use libm::{erf, erfc};
 use thiserror::Error;
 

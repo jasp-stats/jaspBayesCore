@@ -84,7 +84,7 @@ For $a \ge 0$, the standard-normal log-survival function $\ln S(a) = \ln(1 - \Ph
 \tag{1.1}
 ```
 
-At $a = 26$, the omitted 17th alternating term has magnitude $33!! / 26^{34} \approx 2.6 \times 10^{-30}$, far below IEEE-754 double precision ($\varepsilon_{\mathrm{mach}} \approx 2.22 \times 10^{-16}$). Using `libm::{erf, erfc}` (pure-Rust musl port) avoids a $10^{-10}$ polynomial-constant truncation error present in `statrs 0.18`'s `erf_impl` on $[0.5, 2.25]$.
+At $a = 26$, the omitted 17th alternating term has magnitude $33!! / 26^{34} \approx 2.6 \times 10^{-30}$, far below IEEE-754 double precision ($\varepsilon_{\mathrm{mach}} \approx 2.22 \times 10^{-16}$). Using `libm::{erf, erfc}` (pure-Rust musl port) avoids a $10^{-10}$ polynomial-constant truncation error present in `statrs 0.18`'s `erf_impl` on $[0.5, 2.25]$; this can switch directly to `std` once Rust's `f64::{erf, erfc}` leave experimental/nightly status.
 
 ---
 
@@ -369,7 +369,7 @@ Exact verbatim output from `python/.venv/bin/python tmp/jaspbayes-rs/docs/method
 | **Transport solver on $0.1 \le \lvert z \rvert \le 5.5$** | Evaluates `logsurv` (`ln(0.5 * erfc(...))`) and `logadd` on every Newton step for all $\lvert z \rvert \ge 0.1$. | Uses direct linear-space `libm::erfc` Newton with hoisted $\sigma$ constants and a 6 ns Abramowitz & Stegun initial guess on $0.1 \le \lvert z \rvert \le 5.5$, switching to exact log-space `logsurv` for $\lvert z \rvert > 5.5$. | Mathematically identical root & partials to $\le 3.3 \times 10^{-15}$ (verified against 50-digit `mpmath`), ~3× faster per leapfrog step. |
 | **Gradient computation** | Stan reverse-mode autodiff tape over `simple.stan` / `complex.stan` plus custom partials propagator in `mixture_transport.hpp`. | Hand-derived zero-allocation $O(T(1 + K))$ reverse-mode suffix-sum gradient (`@method:ssm-logp-and-grad`). | Identical gradient to $\le 2.8 \times 10^{-12}$, zero tape allocation overhead. |
 | **NUTS sampler & RNG** | `rstan::sampling` (Stan C++ `diag_e` NUTS, Boost PRNG, process-level `parallel` fork/PSOCK). | `nuts-rs` v0.19 `DiagNutsSettings` + Rayon threads + `StdRng` / `ChaCha8Rng`. | Identical target posterior; different seed-to-trajectory mapping; supports live 200 ms progress heartbeats and instant mid-tree cancellation. |
-| **`erfc` implementation** | Platform C++ `std::erfc`. | Pure-Rust musl `libm::{erf, erfc}` (`< 1 ULP` across all platforms). | Eliminates a $10^{-10}$ accuracy gap observed in `statrs 0.18`'s `erf_impl` on $[0.5, 2.25]$. |
+| **`erfc` implementation** | Platform C++ `std::erfc`. | Pure-Rust musl `libm::{erf, erfc}` (`< 1 ULP` across all platforms; can switch to `std` once Rust's `f64::{erf, erfc}` stabilize). | Eliminates a $10^{-10}$ accuracy gap observed in `statrs 0.18`'s `erf_impl` on $[0.5, 2.25]$. |
 
 ---
 
