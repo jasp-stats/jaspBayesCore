@@ -38,6 +38,8 @@ pub mod math;
 pub mod mixed;
 pub mod posterior;
 pub mod regression;
+#[cfg(feature = "mixed")]
+pub mod ssm;
 pub mod ttest;
 
 pub use bma::{
@@ -82,6 +84,12 @@ pub use posterior::{equal_tailed_interval, hpd_interval, summarize_draws, Poster
 pub use regression::{
     bas_glm_logistic, bas_lm, BasCoeffSummary, BasLinearConfig, BasLinearPrior, BasLinearResult,
     BasLogisticConfig, BasLogisticPrior, BasLogisticResult, BasModelPrior, BasModelRow,
+};
+#[cfg(feature = "mixed")]
+pub use ssm::{
+    eval_ssm_logp_and_grad, normal_mixture_transport, sample_ssm_acceptance,
+    sample_ssm_acceptance_with_progress, SsmChainOutput, SsmConfig, SsmSampleResult,
+    TransportResult,
 };
 pub use ttest::equivalence::{equivalence_ttest_bf_from_stat, EquivalenceTTestResult};
 pub use ttest::informed::{

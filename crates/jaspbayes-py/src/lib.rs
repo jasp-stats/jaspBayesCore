@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 mod mixed;
+mod ssm;
 
 pub(crate) fn to_py_err(e: BfError) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -2485,5 +2486,8 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mixed::PyEmmeansResult>()?;
     m.add_function(wrap_pyfunction!(mixed::py_fit_blmm, m)?)?;
     m.add_function(wrap_pyfunction!(mixed::py_fit_bglmm, m)?)?;
+    m.add_function(wrap_pyfunction!(ssm::py_sample_ssm_acceptance, m)?)?;
+    m.add_function(wrap_pyfunction!(ssm::py_ssm_normal_mixture_transport, m)?)?;
+    m.add_function(wrap_pyfunction!(ssm::py_ssm_logp_and_grad, m)?)?;
     Ok(())
 }
