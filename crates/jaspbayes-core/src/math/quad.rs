@@ -1173,8 +1173,30 @@ pub fn quad_log_finite<F: Fn(f64) -> f64>(
         }
     }
 
+    let f_shifted = |x: f64| -> f64 {
+        let diff = log_f(x) - best_lf;
+        if diff < -740.0 || !diff.is_finite() {
+            0.0
+        } else {
+            diff.exp()
+        }
+    };
+
+    // Ultra-narrow interval: integrate directly without breakpoint clamping or dedup collapse.
+    let scale_ref = 1.0 + a.abs().max(b.abs());
+    if width <= 1e-10 * scale_ref {
+        let r = quad_finite(f_shifted, a, b, 0.0, eps_rel, max_subdivisions);
+        return if r.value <= 0.0 || !r.value.is_finite() {
+            (f64::NEG_INFINITY, f64::NAN)
+        } else {
+            (best_lf + r.value.ln(), r.abs_error / r.value)
+        };
+    }
+
     // Estimate local drop scale around best_x to build geometric breakpoints
-    let mut w = min_hint_s.clamp(1e-10, width * 0.25);
+    let max_w = width * 0.25;
+    let min_w = 1e-10_f64.min(max_w);
+    let mut w = min_hint_s.clamp(min_w, max_w);
     let dir = if best_x - a >= b - best_x { -1.0 } else { 1.0 };
     let max_d = if dir < 0.0 { best_x - a } else { b - best_x };
     let mut h = w.min(max_d * 0.5);
@@ -1227,16 +1249,7 @@ pub fn quad_log_finite<F: Fn(f64) -> f64>(
         sp *= 8.0;
     }
     pts.sort_by(|x, y| x.total_cmp(y));
-    pts.dedup_by(|x, y| (*x - *y).abs() <= 1e-14 * (1.0 + x.abs()));
-
-    let f_shifted = |x: f64| -> f64 {
-        let diff = log_f(x) - best_lf;
-        if diff < -740.0 || !diff.is_finite() {
-            0.0
-        } else {
-            diff.exp()
-        }
-    };
+    pts.dedup_by(|x, y| (*x - *y).abs() <= (1e-14 * (1.0 + x.abs())).min(width * 1e-6));
 
     // Integrate panels touching best_x first to anchor absolute tolerance for far panels
     let star_idx = pts

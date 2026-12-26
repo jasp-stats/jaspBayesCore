@@ -879,6 +879,11 @@ fn evaluate_linear_model(
             (beta, diag)
         }
         None => {
+            if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+                return Err(BfError::Numerical(
+                    "non-finite cross-product matrix in bas_lm (rescale extreme inputs)".into(),
+                ));
+            }
             let svd = a.svd(true, true);
             let max_sv = svd.singular_values.max();
             let tol = max_sv * 1e-12;

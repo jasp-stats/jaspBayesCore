@@ -207,25 +207,29 @@ fn fit_logistic_irls(
             (0..d).map(|j| inv[(j, j)].max(0.0).sqrt()).collect()
         }
         None => {
-            // Rank-deficient / separated Fisher info: use SVD pseudoinverse rather than
-            // adding an arbitrary 1e-8 ridge that inflates SEs to ~1e4.
-            let svd = info.clone().svd(true, true);
-            let max_sv = svd.singular_values.max();
-            let tol = max_sv * 1e-12;
-            let mut diag = vec![0.0; d];
-            if let Some(vt) = svd.v_t {
-                for i in 0..d {
-                    let sv = svd.singular_values[i];
-                    if sv > tol {
-                        let inv_sv = 1.0 / sv;
-                        for j in 0..d {
-                            let v_ji = vt[(i, j)];
-                            diag[j] += v_ji * v_ji * inv_sv;
+            if !info.iter().all(|v| v.is_finite()) {
+                vec![f64::NAN; d]
+            } else {
+                // Rank-deficient / separated Fisher info: use SVD pseudoinverse rather than
+                // adding an arbitrary 1e-8 ridge that inflates SEs to ~1e4.
+                let svd = info.clone().svd(true, true);
+                let max_sv = svd.singular_values.max();
+                let tol = max_sv * 1e-12;
+                let mut diag = vec![0.0; d];
+                if let Some(vt) = svd.v_t {
+                    for i in 0..d {
+                        let sv = svd.singular_values[i];
+                        if sv > tol {
+                            let inv_sv = 1.0 / sv;
+                            for j in 0..d {
+                                let v_ji = vt[(i, j)];
+                                diag[j] += v_ji * v_ji * inv_sv;
+                            }
                         }
                     }
                 }
+                diag.into_iter().map(|v| v.max(0.0).sqrt()).collect()
             }
-            diag.into_iter().map(|v| v.max(0.0).sqrt()).collect()
         }
     };
 
