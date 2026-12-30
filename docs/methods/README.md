@@ -1,6 +1,6 @@
 # `jaspBayesCore` — Methods & Formulas Manual
 
-> **Living mathematical specification for the Rust Bayesian statistical engine (`jaspBayesCore`), directly linked to source code via 134 CI-verified `@method:` anchors and validated across 355 independent arbitrary-precision `mpmath` and R package checks.**
+> **Living mathematical specification for the Rust Bayesian statistical engine (`jaspBayesCore`), directly linked to source code via 177 CI-verified `@method:` anchors and validated across 493 independent arbitrary-precision `mpmath` and R package checks.**
 
 Inspired by the [Minitab Methods and Formulas](https://support.minitab.com/) and [Stan Functions Reference](https://mc-stan.org/docs/functions-reference/) documentation standards, every model family in `jaspBayesCore` is documented from statistical model and prior specification through marginal likelihood derivation, numerical integration / Laplace / QMC / MCMC algorithms, edge cases, and explicit differences relative to reference R packages.
 
@@ -12,7 +12,7 @@ To prevent duplication across analyses while giving both statisticians and modul
 
 | Tier | Location | Scope | Audience |
 |---|---|---|---|
-| **Tier 1: Engine Mathematical Reference** | `jaspBayesCore/docs/methods/` *(this directory, 9 chapters)* | Model families, likelihoods, priors, marginal likelihood derivations, numerical quadrature / Laplace / RQMC / NUTS / RJMCMC algorithms, `@method:<id>` code anchors, and arbitrary-precision `mpmath` + R oracle verification scripts. | Statistical reviewers, core contributors, external auditors. |
+| **Tier 1: Engine Mathematical Reference** | `jaspBayesCore/docs/methods/` *(this directory, 11 chapters)* | Model families, likelihoods, priors, marginal likelihood derivations, numerical quadrature / Laplace / RQMC / NUTS / RJMCMC / Durbin–Koopman / Gibbs algorithms, `@method:<id>` code anchors, and arbitrary-precision `mpmath` + R oracle verification scripts. | Statistical reviewers, core contributors, external auditors. |
 | **Tier 2: Workflow & Analysis Cards** | `jasp-bayes/docs/WORKFLOWS.md` & `jasp-<module>/docs/methods/<Analysis>.md` *(17 cards across 7 module repos)* | Shared JASP Bayesian workflows (BMA, Westfall multiplicity, sequential/robustness orchestration) and 1-page per-analysis Methods Cards mapping QML options, preprocessing, missing-value rules, caching boundaries, and footnotes onto Tier 1 equations. | JASP module authors, applied researchers, UI/QA reviewers. |
 
 ---
@@ -24,15 +24,15 @@ Every numbered derivation in this manual is backed by two automated CI invariant
 1. **Symbol-based `@method:<id>` anchors (zero line-number rot):**
    Each Rust kernel carries a stable comment anchor (e.g., `// @method: jzs-ttest-bf` immediately above `pub fn ttest_bf_from_stat`). Chapters cite `@method:jzs-ttest-bf`, and [`check_method_tags.py`](check_method_tags.py) verifies in CI that every referenced anchor resolves uniquely to a live Rust function in `crates/jaspbayes-core/src/`, that zero anchors are orphaned, and that every Tier 1 and Tier 2 document passes GitHub Flavored Markdown + MathJax safety linting.
 2. **Independent arbitrary-precision verification (`mpmath` + reference R packages):**
-   Each of the 9 chapters ships a standalone Python verifier in `docs/methods/verify/` that evaluates every numbered equation directly from its mathematical definition at 35–50 decimal digits using `mpmath` (20+ digits beyond IEEE-754 `f64`, sharing zero code with `jaspBayesCore`), compares against `jaspbayes_rs` (or the standalone Rust math probe for internal `math::*` primitives), and cross-checks against the corresponding R packages (`BayesFactor 0.9.12-4.8`, `BAS 2.1.0`, `coda 0.19.4.1`, `Rmath` / `stats`).
+   Each of the 11 chapters ships a standalone Python verifier in `docs/methods/verify/` that evaluates every numbered equation directly from its mathematical definition at 35–50 decimal digits using `mpmath` (20+ digits beyond IEEE-754 `f64`, sharing zero code with `jaspBayesCore`), compares against `jaspbayes_rs` (or the standalone Rust math probe for internal `math::*` primitives), and cross-checks against the corresponding R packages (`BayesFactor 0.9.12-4.8`, `BAS 2.1.0`, `coda 0.19.4.1`, `bsts 0.9.11`, `Boom 0.9.16`, `BoomSpikeSlab 1.2.7`, `Bayesrel 0.7.9`, `Rmath` / `stats`).
 
 ### Quick Verification Commands
 
 ```bash
-# 1. Verify all 134 @method:<id> anchors and GitHub MathJax safety across all Tier 1 + Tier 2 docs
+# 1. Verify all 177 @method:<id> anchors and GitHub MathJax safety across all Tier 1 + Tier 2 docs
 python3 docs/methods/check_method_tags.py
 
-# 2. Run all 9 independent arbitrary-precision mpmath (+ optional R package) oracle suites
+# 2. Run all 11 independent arbitrary-precision mpmath (+ optional R package) oracle suites
 python3 docs/methods/verify/verify_01_ttests.py
 python3 docs/methods/verify/verify_02_correlation.py
 python3 docs/methods/verify/verify_03_anova_lm.py
@@ -42,6 +42,8 @@ python3 docs/methods/verify/verify_06_mixed_models.py
 python3 docs/methods/verify/verify_07_bma_posteriors.py
 python3 docs/methods/verify/verify_08_numerical_methods.py
 python3 docs/methods/verify/verify_09_ssm_acceptance.py
+python3 docs/methods/verify/verify_10_bsts.py
+python3 docs/methods/verify/verify_11_reliability.py
 # Add --no-r to any verifier to skip R cross-checks when Rscript is absent
 
 # 3. Render local HTML + KaTeX preview (with clickable @method: badges)
@@ -63,8 +65,10 @@ python3 docs/methods/render_preview.py
 | [07 — BMA & Posterior Summaries](07-bma-posteriors.md) | Shift-Invariant Log-Space Model Posteriors & Leave-One-Out $\mathrm{BF}_M$, All-Models & Matched-Models $\mathrm{BF}_{\mathrm{incl}}$, Cumulative-Mass Selection with Effect Rescue, Type 7 & Multi-Component Weighted Quantiles, Kish-ESS Boundary-Reflected KDE, Chen–Shao Shortest-Interval HPD | `BAS 2.1.0`, `coda 0.19.4.1`, `stats`, `jaspAnova`, `jaspRegression` | 10 | Verified ([`verify_07_bma_posteriors.py`](verify/verify_07_bma_posteriors.py), 37/37) | Pending statistical review |
 | [08 — Numerical Methods & Special Functions](08-numerical-methods.md) | Adaptive G7-K15 Quadrature (`quad_finite`, `quad_semi_inf`, `quad_log_inf`, `quad_log_semi_inf`, `quad_log_finite`, `fast_quantiles_from_log_density`), Cranley–Patterson Shifted Halton RQMC (512+ Primes), `stirling_corr`, Mächler `log1mexp`, `log_complement_norm_prob`, `log_dt_scaled`, `log_dnct`, `log_ndtr`, `log_norm_ppf`, `log_pbeta_pair`, `inv_log_beta_cdf`, Robert (1995) `sample_trunc_norm_exact` | `QUADPACK`, `R stats::integrate`, `Rmath`, `BayesFactor 0.9.12-4.8`, `statrs` | 16 (+1 cross-ref) | Verified ([`verify_08_numerical_methods.py`](verify/verify_08_numerical_methods.py), 68/68) | Pending statistical review |
 | [09 — Bayesian State-Space Acceptance Sampling](09-ssm-acceptance.md) | Logit State-Space Jump Model, Exact Normal-Mixture Quantile Transport (`libm::erfc` + 16-Term Mills Tail) & Implicit Derivatives, $O(T(1 + K))$ Reverse-Mode Suffix-Sum Gradients, Parallel `nuts-rs` Sampling, Predictive `y_pred` & Posterior Jump Responsibilities | `jaspAcceptanceSampling`, `rstan`, `Stan`, `stats` | 5 | Verified ([`verify_09_ssm_acceptance.py`](verify/verify_09_ssm_acceptance.py), 51/51) | Pending statistical review |
+| [10 — Bayesian Structural Time Series (BSTS)](10-bsts.md) | Joseph-Stabilized Univariate Kalman Filter & Exact RTS Smoother (with Missing `NA`), Zero-Refactor Durbin–Koopman (2002) Simulation Smoother, All 6 State Components (Local Level, LLT, Semi-Local Linear Trend, Seasonal, AR / Auto-AR, Dynamic Regression), Collapsed Zellner Spike-and-Slab Regression, `SuggestBurn`, Goodness-of-Fit & Multi-Step Forecasting | `bsts 0.9.11`, `Boom 0.9.16`, `BoomSpikeSlab 1.2.7`, `jaspTimeSeries`, `jaspBsts` | 22 | Verified ([`verify_10_bsts.py`](verify/verify_10_bsts.py), 55/55) | Pending statistical review |
+| [11 — Bayesian Reliability & Rater Agreement](11-reliability.md) | Conjugate Inverse-Wishart & Missing-Data Covariance Gibbs (`alpha`, `lambda2`, Split-Half, Average Inter-Item & Item-Rest), Single-Factor CFA Gibbs (`omega`, Null Model, `B-LR`/`B-SRMR`/`B-RMSEA`/`B-CFI`/`B-TLI`, Cochran–Wishart PPC), Multidimensional CFA Gibbs (`secondOrder`, `biFactor`, `correlated` `omega_t`/`omega_h`), Log-Space Dirichlet Rater Agreement (Cohen / Weighted / Fleiss $\kappa$) | `Bayesrel 0.7.9`/`0.8.0`, `LaplacesDemon`, `jaspReliability`, `jaspReliabilityNg` | 21 | Verified ([`verify_11_reliability.py`](verify/verify_11_reliability.py), 83/83) | Pending statistical review |
 
-*Total: **9/9 chapters verified**, **134/134 `@method:` anchors**, **355/355 independent `mpmath` + R oracle checks passing**.*
+*Total: **11/11 chapters verified**, **177/177 `@method:` anchors**, **493/493 independent `mpmath` + R oracle checks passing**.*
 
 ---
 

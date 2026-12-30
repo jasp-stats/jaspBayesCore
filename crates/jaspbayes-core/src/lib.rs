@@ -26,8 +26,22 @@
 //!   hand-derived analytic gradients for all 8 GLM families & links, Stan `decov()` Cholesky-LKJ
 //!   non-centered random effects, parallel `nuts-rs` HMC sampling, `stanova` back-transformed tables,
 //!   `VarCorr`, `ranef`, `WAIC` + `PSIS-LOO`, and `emmeans` / `emtrends` / custom contrasts.
+//! - **Bayesian Structural Time Series (`BSTS`)** (`bsts` / `Boom` / `BoomSpikeSlab` / `jaspTimeSeries` / `jaspBsts`):
+//!   Joseph-stabilized univariate Kalman filter & exact RTS disturbance smoother (with missing `NA`
+//!   observations), zero-refactor Durbin–Koopman (2002) simulation smoother, all 6 Gaussian state
+//!   components (Local Level, Local Linear Trend, Semi-Local Linear Trend, Seasonal, AR / Auto-AR,
+//!   Dynamic Regression), collapsed Zellner spike-and-slab regression with nuisance-term support,
+//!   `suggest_burn`, goodness-of-fit summaries, and multi-step posterior predictive forecasting.
+//! - **Bayesian Reliability & Rater Agreement** (`Bayesrel` / `jaspReliability`):
+//!   conjugate Inverse-Wishart & missing-data data-augmentation covariance Gibbs sampler
+//!   (Cronbach's `alpha`, Guttman's `lambda2`, odd-even split-half, average inter-item & item-rest
+//!   correlations), single-factor Bayesian CFA Gibbs sampler for unidimensional `omega` + null model
+//!   & Bayesian SEM fit indices (`B-LR`, `B-SRMR`, `B-RMSEA`, `B-CFI`, `B-TLI`, PPC), multidimensional
+//!   second-order / bi-factor / correlated-factors CFA Gibbs samplers (`omega_t`, `omega_h`), and
+//!   log-space Dirichlet Bayesian rater agreement (Cohen's unweighted/weighted and Fleiss' `kappa`).
 
 pub mod bma;
+pub mod bsts;
 pub mod correlation;
 pub mod design;
 pub mod error;
@@ -38,6 +52,7 @@ pub mod math;
 pub mod mixed;
 pub mod posterior;
 pub mod regression;
+pub mod reliability;
 #[cfg(feature = "mixed")]
 pub mod ssm;
 pub mod ttest;
@@ -46,6 +61,16 @@ pub use bma::{
     compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs,
     matched_inclusion_bfs_with_priors, select_bma_model_indices, weighted_empirical_kde,
     weighted_empirical_quantiles, InclusionBfResult, ModelPosteriorsResult, SelectedBmaModels,
+};
+pub use bsts::{
+    build_spike_slab_prior, durbin_koopman_draw, durbin_koopman_mc_summary, fit_bsts,
+    fit_bsts_with_progress, is_ar_stationary, kalman_filter, kalman_filter_and_smoother,
+    log_upper_inc_gamma_ratio, predict_bsts, sample_spike_slab_step, sample_trunc_gamma,
+    sample_trunc_normal, spike_slab_log_marginal, suggest_burn, summarize_bsts, Ar1PriorSpec,
+    AutoArPriorSpec, BstsConfig, BstsFit, BstsPredictResult, BstsProgressCallback, BstsSummary,
+    CompiledSpikeSlabPrior, ComponentDraws, KalmanFilterCache, KalmanFilterOutput, NormalPriorSpec,
+    SdPriorSpec, SpikeSlabMarginalOutput, SpikeSlabPriorSpec, SsmMatrices, StateComponentSpec,
+    TimeVarying,
 };
 pub use correlation::{
     kendall_bf, kendall_bf_from_stat, kendall_robustness_curve, kendall_sequential_at,
@@ -84,6 +109,24 @@ pub use posterior::{equal_tailed_interval, hpd_interval, summarize_draws, Poster
 pub use regression::{
     bas_glm_logistic, bas_lm, BasCoeffSummary, BasLinearConfig, BasLinearPrior, BasLinearResult,
     BasLogisticConfig, BasLogisticPrior, BasLogisticResult, BasModelPrior, BasModelRow,
+};
+pub use reliability::{
+    avg_inter_item_cor_from_cov, brmsea_from_deviance, build_weight_matrix,
+    compute_all_cov_coefficients, compute_all_cov_coefficients_flat, compute_bayesian_fit_indices,
+    compute_bayesian_fit_indices_flat, compute_multidim_omega_and_cov_flat,
+    compute_ppc_eigenvalues, cov_to_cor, cronbach_alpha_from_cov, deviance_from_cov,
+    guttman_lambda2_from_cov, impl_cov_bifactor, impl_cov_correlated, impl_cov_second_order,
+    impl_cov_unidimensional, odd_even_splits, omega_correlated, omega_unidimensional,
+    omegas_bifactor, omegas_second_order, rater_agreement_exact_moments, sample_cov_prior,
+    sample_inv_wishart, sample_item_rest_correlation, sample_multidim_prior,
+    sample_omega_uni_prior, sample_rater_agreement, sample_reliability_cov,
+    sample_reliability_multidim, sample_reliability_omega, sample_reliability_omega_null,
+    scale_cov_matrix, splithalf_from_cov, srmr_from_cov, standardize_loadings, vehtari_rhat_ess,
+    BayesianFitResult, ChainParamSummary, CovCoefficientsResult, CovPriorResult, CovSamplerConfig,
+    CovSamplerResult, ItemRestResult, MultidimConfig, MultidimModelType, MultidimPriorResult,
+    MultidimPriors, MultidimResult, OmegaNullResult, OmegaUniConfig, OmegaUniResult,
+    PpcEigenvaluesResult, RaterAgreementConfig, RaterAgreementExactMoments, RaterAgreementResult,
+    RaterChanceScheme, RaterWeightScheme, ReliabilityProgressCallback,
 };
 #[cfg(feature = "mixed")]
 pub use ssm::{

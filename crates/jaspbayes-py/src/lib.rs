@@ -11,7 +11,9 @@ use pyo3::buffer::{Element, PyBuffer};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+mod bsts;
 mod mixed;
+mod reliability;
 mod ssm;
 
 pub(crate) fn to_py_err(e: BfError) -> PyErr {
@@ -2489,5 +2491,7 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ssm::py_sample_ssm_acceptance, m)?)?;
     m.add_function(wrap_pyfunction!(ssm::py_ssm_normal_mixture_transport, m)?)?;
     m.add_function(wrap_pyfunction!(ssm::py_ssm_logp_and_grad, m)?)?;
+    bsts::register(m)?;
+    reliability::register(m)?;
     Ok(())
 }
