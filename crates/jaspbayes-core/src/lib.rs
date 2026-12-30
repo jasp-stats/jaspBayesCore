@@ -40,6 +40,8 @@
 //!   second-order / bi-factor / correlated-factors CFA Gibbs samplers (`omega_t`, `omega_h`), and
 //!   log-space Dirichlet Bayesian rater agreement (Cohen's unweighted/weighted and Fleiss' `kappa`).
 
+pub mod bart;
+pub mod bfpack;
 pub mod bma;
 pub mod bsts;
 pub mod correlation;
@@ -54,9 +56,17 @@ pub mod posterior;
 pub mod regression;
 pub mod reliability;
 #[cfg(feature = "mixed")]
+pub mod robtt;
+#[cfg(feature = "mixed")]
 pub mod ssm;
 pub mod ttest;
 
+pub use bart::{
+    bart_calibrate_lambda, bart_calibrate_tau, bart_tree_log_marginal, build_cutpoints,
+    dart_theta_log_posterior, estimate_sigma_ols, fit_bart, fit_bart_with_progress, predict_bart,
+    tree_split_prior, BartConfig, BartCutpoints, BartFit, BartPredictResult, BartProgressCallback,
+    TreeMarginalOutput,
+};
 pub use bma::{
     compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs,
     matched_inclusion_bfs_with_priors, select_bma_model_indices, weighted_empirical_kde,
