@@ -13,7 +13,7 @@ To prevent duplication across analyses while giving both statisticians and modul
 | Tier | Location | Scope | Audience |
 |---|---|---|---|
 | **Tier 1: Engine Mathematical Reference** | `jaspBayesCore/docs/methods/` *(this directory, 11 chapters)* | Model families, likelihoods, priors, marginal likelihood derivations, numerical quadrature / Laplace / RQMC / NUTS / RJMCMC / Durbin–Koopman / Gibbs algorithms, `@method:<id>` code anchors, and arbitrary-precision `mpmath` + R oracle verification scripts. | Statistical reviewers, core contributors, external auditors. |
-| **Tier 2: Workflow & Analysis Cards** | `jasp-bayes/docs/WORKFLOWS.md` & `jasp-<module>/docs/methods/<Analysis>.md` *(17 cards across 7 module repos)* | Shared JASP Bayesian workflows (BMA, Westfall multiplicity, sequential/robustness orchestration) and 1-page per-analysis Methods Cards mapping QML options, preprocessing, missing-value rules, caching boundaries, and footnotes onto Tier 1 equations. | JASP module authors, applied researchers, UI/QA reviewers. |
+| **Tier 2: Workflow & Analysis Cards** | `jasp-bayes/docs/WORKFLOWS.md` & `jasp-<module>/docs/methods/<Analysis>.md` *(23 cards across 11 module repos)* | Shared JASP Bayesian workflows (BMA, Westfall multiplicity, sequential/robustness orchestration) and 1-page per-analysis Methods Cards mapping QML options, preprocessing, missing-value rules, caching boundaries, and footnotes onto Tier 1 equations. | JASP module authors, applied researchers, UI/QA reviewers. |
 
 ---
 
@@ -86,6 +86,10 @@ Cross-module Bayesian orchestration is documented in `jasp-bayes/docs/WORKFLOWS.
 | `RensDofferhoff/jasp-mixed-models` | `docs/methods/MixedModelsBayesian.md` *(BLMM + BGLMM)* | Chapters 06, 07 |
 | `RensDofferhoff/jasp-learn-bayes` | `docs/methods/LearnBayes.md` *(all 7 `LS*` pedagogical analyses)* | Chapter 05 |
 | `RensDofferhoff/jasp-acceptance-sampling` | `docs/methods/BayesianSSMforAS.md` | Chapter 09 |
+| `RensDofferhoff/jasp-time-series` | `docs/methods/BayesianStateSpace.md` | Chapter 10 |
+| `RensDofferhoff/jasp-bsts` | `docs/methods/BayesianStateSpace.md` | Chapter 10 |
+| `RensDofferhoff/jasp-reliability` | `docs/methods/ReliabilityUnidimensionalBayesian.md`, `ReliabilityMultidimensionalBayesian.md`, `RaterAgreementBayesian.md` | Chapter 11 |
+| `RensDofferhoff/jasp-prophet` | `docs/methods/Prophet.md` | Self-contained (`prophet.stan` MAP + NUTS) |
 
 ---
 
