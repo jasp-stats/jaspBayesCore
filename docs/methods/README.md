@@ -13,7 +13,7 @@ To prevent duplication across analyses while giving both statisticians and modul
 | Tier | Location | Scope | Audience |
 |---|---|---|---|
 | **Tier 1: Engine Mathematical Reference** | `jaspBayesCore/docs/methods/` *(this directory, 14 chapters)* | Model families, likelihoods, priors, marginal likelihood derivations, numerical quadrature / Laplace / RQMC / NUTS / RJMCMC / Durbin–Koopman / Gibbs / Bridge Sampling algorithms, `@method:<id>` code anchors, and arbitrary-precision `mpmath` + R oracle verification scripts. | Statistical reviewers, core contributors, external auditors. |
-| **Tier 2: Workflow & Analysis Cards** | `jasp-bayes/docs/WORKFLOWS.md` & `jasp-<module>/docs/methods/<Analysis>.md` *(26 cards across 14 module repos)* | Shared JASP Bayesian workflows (BMA, Westfall multiplicity, sequential/robustness orchestration) and 1-page per-analysis Methods Cards mapping QML options, preprocessing, missing-value rules, caching boundaries, and footnotes onto Tier 1 equations. | JASP module authors, applied researchers, UI/QA reviewers. |
+| **Tier 2: Workflow & Analysis Cards** | `jasp-bayes/docs/WORKFLOWS.md` & `jasp-<module>/docs/methods/<Analysis>.md` *(32 cards across 19 module repos)* | Shared JASP Bayesian workflows (BMA, Westfall multiplicity, sequential/robustness orchestration) and 1-page per-analysis Methods Cards mapping QML options, preprocessing, missing-value rules, caching boundaries, and footnotes onto Tier 1 equations. | JASP module authors, applied researchers, UI/QA reviewers. |
 
 ---
 
@@ -91,7 +91,7 @@ Cross-module Bayesian orchestration is documented in `jasp-bayes/docs/WORKFLOWS.
 | `RensDofferhoff/jasp-frequencies` | `docs/methods/BinomialTestBayesian.md`, `MultinomialTestBayesian.md`, `ContingencyTablesBayesian.md`, `ABTestBayesian.md`, `InformedFrequenciesBayesian.md`, `RegressionLogLinearBayesian.md` | Chapters 05, 07 |
 | `RensDofferhoff/jasp-mixed-models` | `docs/methods/MixedModelsBayesian.md` *(BLMM + BGLMM)* | Chapters 06, 07 |
 | `RensDofferhoff/jasp-learn-bayes` | `docs/methods/LearnBayes.md` *(all 7 `LS*` pedagogical analyses)* | Chapter 05 |
-| `RensDofferhoff/jasp-acceptance-sampling` | `docs/methods/BayesianSSMforAS.md` | Chapter 09 |
+| `RensDofferhoff/jasp-acceptance-sampling` | `docs/methods/BayesianSSMforAS.md`, `BayesianSampling.md` *(conjugate Beta-Binomial & SSM)* | Chapter 09 + Self-contained (`jaspAcceptanceSampling`) |
 | `RensDofferhoff/jasp-time-series` | `docs/methods/BayesianStateSpace.md` | Chapter 10 |
 | `RensDofferhoff/jasp-bsts` | `docs/methods/BayesianStateSpace.md` | Chapter 10 |
 | `RensDofferhoff/jasp-reliability` | `docs/methods/ReliabilityUnidimensionalBayesian.md`, `ReliabilityMultidimensionalBayesian.md`, `RaterAgreementBayesian.md` | Chapter 11 |
@@ -99,6 +99,11 @@ Cross-module Bayesian orchestration is documented in `jasp-bayes/docs/WORKFLOWS.
 | `RensDofferhoff/jasp-predictive-analytics` | `docs/methods/PredictiveAnalytics.md` | Chapters 10, 12 |
 | `RensDofferhoff/jasp-robust-ttests` | `docs/methods/RobustBayesianTTest.md` *(BMA, Robust BMA & Truncated BMA t-tests)* | Chapter 13 |
 | `RensDofferhoff/jasp-bfpack` | `docs/methods/BFpack.md` *(all 9 `bfpack*` analyses)* | Chapter 14 |
+| `RensDofferhoff/jasp-summary-statistics` | `docs/methods/SummaryStatisticsBayesian.md` *(all 9 Bayesian summary-stat analyses)* | Chapters 01, 02, 04, 05 |
+| `RensDofferhoff/jasp-bff` | `docs/methods/BayesFactorFunctions.md` *(all 6 non-local moment BFF analyses)* | Self-contained (`BFF` / Johnson et al., 2023) |
+| `RensDofferhoff/jasp-audit` | `docs/methods/AuditBayesian.md` *(Workflow, Planning, Evaluation, Estimation + Bayesian Benford & Fairness)* | Chapters 02, 05 + `jfa` conjugate engine |
+| `RensDofferhoff/jasp-equivalence-ttests` | `docs/methods/EquivalenceTTestBayesian.md` *(Independent, Paired & One-Sample Bayesian equivalence)* | Chapter 01 |
+| `RensDofferhoff/jasp-power` | `docs/methods/BayesFactorDesign.md` *(Fixed-n & Sequential BF design analysis)* | Chapter 01 + `bfpwr` Markov quadrature |
 
 ---
 
