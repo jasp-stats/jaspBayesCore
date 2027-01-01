@@ -41,6 +41,7 @@
 //!   log-space Dirichlet Bayesian rater agreement (Cohen's unweighted/weighted and Fleiss' `kappa`).
 
 pub mod bart;
+pub mod bff;
 pub mod bfpack;
 pub mod bma;
 pub mod bsts;
@@ -66,6 +67,10 @@ pub use bart::{
     dart_theta_log_posterior, estimate_sigma_ols, fit_bart, fit_bart_with_progress, predict_bart,
     tree_split_prior, BartConfig, BartCutpoints, BartFit, BartPredictResult, BartProgressCallback,
     TreeMarginalOutput,
+};
+pub use bff::{
+    bff_chi2_grid, bff_chi2_logbf10, bff_f_grid, bff_f_logbf10, bff_t_grid, bff_t_logbf10,
+    bff_z_grid, bff_z_logbf10,
 };
 pub use bma::{
     compute_model_posteriors, inclusion_bfs, matched_inclusion_bfs,

@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 mod bart;
+mod bff;
 mod bfpack;
 mod bsts;
 mod mixed;
@@ -2495,6 +2496,7 @@ fn _jaspbayes_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ssm::py_ssm_normal_mixture_transport, m)?)?;
     m.add_function(wrap_pyfunction!(ssm::py_ssm_logp_and_grad, m)?)?;
     bart::register(m)?;
+    bff::register(m)?;
     bfpack::register(m)?;
     bsts::register(m)?;
     reliability::register(m)?;
